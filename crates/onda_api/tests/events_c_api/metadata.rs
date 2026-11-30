@@ -1,6 +1,32 @@
 use super::*;
 
 #[test]
+fn declared_latency_is_available_without_an_instance() {
+    unsafe {
+        for (source, samples) in [
+            ("sample { out1 = in1 }", 0),
+            (
+                "latency 128 / i32(SR / HOST_SR)\nsample 4 { out1 = in1 }",
+                32,
+            ),
+            ("latency BLOCK_SIZE / 2\nsample { out1 = in1 }", 256),
+            (
+                "proc Main { latency i32(HOST_SR * 0.01)\nsample { out1 = in1 } }",
+                480,
+            ),
+            (
+                "proc Stage { latency 64\nsample { out1 = in1 } }\ninit { s = Stage() }\nlatency s.latency * 2\nsample { out1 = s(in1) }",
+                128,
+            ),
+        ] {
+            let program = compile_program(source);
+            assert_eq!(onda_program_latency_samples(program.0), samples);
+        }
+        assert_eq!(onda_program_latency_samples(std::ptr::null()), 0);
+    }
+}
+
+#[test]
 fn c_api_event_metadata_queries_work() {
     unsafe {
         let program = compile_program(

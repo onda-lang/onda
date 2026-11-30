@@ -325,6 +325,9 @@ fn render_proc(out: &mut String, level: usize, def: &ProcessorDef) {
         def.outs_deferred_count.as_ref(),
         def.outs_deferred_default_ty.as_ref(),
     );
+    if let Some(expr) = &def.latency {
+        lines.push(format!("  {}", crate::formatting::format_latency(expr)));
+    }
     push_param_section(
         &mut lines,
         &def.params,

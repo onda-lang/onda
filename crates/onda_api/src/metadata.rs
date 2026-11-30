@@ -1,6 +1,13 @@
 use super::*;
 
 #[no_mangle]
+pub unsafe extern "C" fn onda_program_latency_samples(program: *const onda_program) -> u32 {
+    program
+        .as_ref()
+        .map_or(0, |program| program.inner.jit.latency_samples())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn onda_input_count(program: *const onda_program) -> i32 {
     if program.is_null() {
         return -1;

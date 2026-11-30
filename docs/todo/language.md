@@ -215,11 +215,9 @@
     - compatibility with ordinary explicit `events` blocks
     - lower routing sugar onto the existing event/delegate machinery rather than introducing a
       second callback model; explicit handlers and `when` remain the stateful routing surface
-  - Add static processor latency metadata and automatic graph delay compensation:
-    - declare latency in host-sample units and expose the resolved value to hosts and graph tools
+  - Build automatic graph delay compensation on top of static `latency` and `<instance>.latency`:
     - accumulate latency through proc composition, proc arrays, explicit delayed edges, and rate changes
     - align converging audio paths without changing intentional feedback delays
-    - diagnose dynamic or otherwise non-provable latency declarations
     - show inserted compensation edges in graph inspection output
   - Add graph introspection metadata for tools:
     - resolved node list

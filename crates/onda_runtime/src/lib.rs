@@ -979,6 +979,10 @@ fn invalid_instance_error() -> RuntimeError {
 unsafe impl Send for Instance {}
 
 impl Instance {
+    pub fn latency_samples(&self) -> u32 {
+        self.program.latency_samples()
+    }
+
     pub fn in_channels(&self) -> usize {
         self.program.required_in_channels()
     }

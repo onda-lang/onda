@@ -154,6 +154,8 @@ use stmt_analysis::*;
 
 #[derive(Debug, Clone)]
 pub struct TypedProgram {
+    /// Declared end-to-end latency of the entry program in host samples.
+    pub latency_samples: u32,
     pub enums: Vec<EnumDef>,
     /// The compile-time host configuration used during semantic analysis.
     /// MIR construction consumes this exact configuration so contextual

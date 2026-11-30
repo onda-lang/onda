@@ -550,7 +550,22 @@ pub(crate) fn specialize_generic_proc_template(
         expand_inline_array_ctor_initializers(&mut def.body);
     }
 
+    let mut latency = template.latency.clone();
+    let mut sample_oversample_factor = template.sample_oversample_factor.clone();
+    for expr in [&mut latency, &mut sample_oversample_factor]
+        .into_iter()
+        .flatten()
+    {
+        substitute_call_type_args_with_bindings_expr(
+            expr,
+            &type_bindings,
+            &format!("processor '{}' declaration", template.name),
+            errors,
+        );
+    }
+
     Some(ProcessorDef {
+        latency,
         loc: template.loc.clone(),
         name: specialized_struct_name(&template.name, type_args),
         type_params: Vec::new(),
@@ -576,7 +591,7 @@ pub(crate) fn specialize_generic_proc_template(
         has_block_block: template.has_block_block,
         has_sample_block: template.has_sample_block,
         has_graph_block: template.has_graph_block,
-        sample_oversample_factor: template.sample_oversample_factor.clone(),
+        sample_oversample_factor,
         init,
         block_compiler_scratch_roots: template.block_compiler_scratch_roots.clone(),
         block_pre,

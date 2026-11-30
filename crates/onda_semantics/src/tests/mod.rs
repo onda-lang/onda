@@ -2,6 +2,7 @@ mod aggregate_width;
 mod array_bindings;
 mod const_arrays;
 mod const_dependencies;
+mod latency;
 mod const_validation;
 mod contextual_consts;
 mod enums;

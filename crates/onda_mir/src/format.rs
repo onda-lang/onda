@@ -96,6 +96,10 @@ impl<'a> Formatter<'a> {
     }
 
     fn format_interface(&mut self) {
+        let latency = self.program.interface.latency_samples;
+        if latency != 0 {
+            self.line(format_args!("latency {latency}"));
+        }
         for (index, input) in self.program.interface.inputs.iter().enumerate() {
             let mut suffix = String::new();
             if let Some(default) = &input.default {

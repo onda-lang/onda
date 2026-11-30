@@ -18,6 +18,7 @@ impl Program {
 // and would be a breaking representation change; executable size is normalized at the MIR boundary.
 #[allow(clippy::large_enum_variant)]
 pub enum Block {
+    Latency(Expr),
     Ins(PortBlock),
     Outs(PortBlock),
     KOuts(PortBlock),
@@ -45,6 +46,7 @@ pub enum Block {
 impl Block {
     pub fn kind(&self) -> BlockKind {
         match self {
+            Self::Latency(_) => BlockKind::Latency,
             Self::Ins(_) => BlockKind::Ins,
             Self::Outs(_) => BlockKind::Outs,
             Self::KOuts(_) => BlockKind::KOuts,
@@ -72,6 +74,7 @@ impl Block {
 
     pub fn loc(&self) -> SourceLoc {
         match self {
+            Self::Latency(expr) => expr.loc(),
             Self::Ins(ports) | Self::Outs(ports) | Self::KOuts(ports) => ports.loc.clone().into(),
             Self::Params(params) => params.loc.clone().into(),
             Self::Const(decl) => decl.loc.clone().into(),
@@ -98,6 +101,7 @@ impl Block {
 
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum BlockKind {
+    Latency,
     Ins,
     Outs,
     KOuts,
@@ -610,6 +614,7 @@ pub struct ConstDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProcessorDef {
+    pub latency: Option<Expr>,
     pub loc: Span,
     pub name: String,
     pub type_params: Vec<String>,

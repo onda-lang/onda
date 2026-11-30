@@ -73,6 +73,7 @@ scheduling, and reusable proofs in one place while allowing target-specific code
 ### `onda_frontend` (`crates/onda_frontend/src`)
 - `lib.rs` — public AST types and diagnostic context.
 - `ast.rs` — AST node definitions.
+- `ast_traversal.rs` — exhaustive whole-program and whole-block expression/statement traversals shared across semantic passes.
 - `source_locations.rs` — transferable source locations sharing immutable file/trace contexts.
   Locations own their context through `Arc`; they remain valid after their program is dropped or
   moved to another thread. No thread-local source registry or bounded context IDs are used.
@@ -106,8 +107,11 @@ scheduling, and reusable proofs in one place while allowing target-specific code
 ### `onda_semantics` (`crates/onda_semantics/src`)
 - `lib.rs` — public types and orchestration wiring; re-exports `pipeline::analyze`.
 - `pipeline.rs`, `pipeline/` — top-level analysis orchestration, with focused modules for
-  compile-time evaluation, const rewriting, integer-range normalization, namespace flattening,
-  and post-analysis validation.
+  pre-analysis preparation (`preparation`), nominal qualification and generic struct specialization
+  (`nominal_specialization`), static latency resolution and `<instance>.latency` composition
+  (`latency`), function monomorphization (`def_monomorphization`), function body typing
+  (`def_body_typing`), final `TypedProgram` assembly (`program_assembly`), compile-time evaluation,
+  const rewriting, integer-range normalization, namespace flattening, and post-analysis validation.
   `const_artifacts` checks and records scalar values, array descriptors, and const-def
   signatures in declaration order. Scalar const initializers evaluate when registered;
   named const arrays retain their initializer until a value is needed. This is array

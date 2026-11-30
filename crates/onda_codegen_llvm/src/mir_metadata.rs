@@ -825,6 +825,7 @@ mod tests {
             types,
             structs: Vec::new(),
             interface: Interface {
+                latency_samples: 0,
                 inputs: vec![
                     Input {
                         name: "gain".to_owned(),

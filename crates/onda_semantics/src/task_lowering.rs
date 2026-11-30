@@ -540,6 +540,7 @@ pub(crate) fn validate_task_source_model(program: &Program, errors: &mut Vec<Dia
             | Block::Params(_)
             | Block::Const(_)
             | Block::Buffers(_)
+            | Block::Latency(_)
             | Block::Assert(_)
             | Block::Namespace(_)
             | Block::NamespaceAlias(_)

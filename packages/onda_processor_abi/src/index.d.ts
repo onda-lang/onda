@@ -325,6 +325,7 @@ export interface OndaProcessorMetadata {
     print_record_header_size_bytes: 12;
   };
   metadata: {
+    latency_samples: number;
     source_files: Array<{ path: string }>;
     log_sites: OndaLogSiteMetadata[];
     inputs: OndaIoMetadata[];

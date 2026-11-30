@@ -318,6 +318,10 @@ impl ConstEntry {
         self.context.declaration_options()
     }
 
+    pub(super) fn uses_caller_context(&self) -> bool {
+        matches!(self.context, ConstContext::Caller(_))
+    }
+
     pub(super) fn evaluation(&self, caller: AnalysisOptions) -> ConstEvaluation<'_> {
         let options = self.context.options(caller);
         let context = CompileContext::new(options);
@@ -524,6 +528,104 @@ impl ConstEnvironment {
                 .collect(),
         }
     }
+}
+
+/// Reports whether `expr` can observe the caller's effective sample rate
+/// directly (`SR`/`SAMPLE_RATE`), through a `const def`, or through a
+/// caller-context synthesized constant default.
+pub(super) fn expr_depends_on_sample_rate(
+    expr: &Expr,
+    artifacts: &SemanticConstArtifacts,
+) -> bool {
+    if expr.walk().any(|node| {
+        matches!(node, Expr::Var { name, .. } if crate::builtins::is_sample_rate_constant_name(name))
+    }) {
+        return true;
+    }
+
+    let dependencies = const_dependencies_from_exprs([expr], artifacts);
+    let mut pending = Vec::<Declaration>::new();
+    for name in dependencies.defs {
+        if let Some(def) = artifacts.const_defs.get(&name) {
+            pending.push(Declaration::Def(def.clone()));
+        }
+    }
+    for name in dependencies.values {
+        if let Some(entry) = artifacts.const_values.entries.get(&name) {
+            if entry.uses_caller_context() {
+                pending.push(Declaration::Value(entry.clone()));
+            }
+        }
+    }
+
+    let mut visited_defs = HashSet::<usize>::new();
+    let mut visited_values = HashSet::<usize>::new();
+    while let Some(declaration) = pending.pop() {
+        match declaration {
+            Declaration::Def(def) => {
+                if !visited_defs.insert(Rc::as_ptr(&def) as usize) {
+                    continue;
+                }
+                let mut depends = false;
+                visit_const_def_references(&def.declaration, &mut |node| {
+                    if !depends {
+                        depends = matches!(
+                            node,
+                            Expr::Var { name, .. }
+                                if crate::builtins::is_sample_rate_constant_name(name)
+                        );
+                    }
+                });
+                if depends {
+                    return true;
+                }
+                pending.extend(def.environment.defs.values().cloned().map(Declaration::Def));
+                pending.extend(
+                    def.environment
+                        .values
+                        .entries
+                        .values()
+                        .filter(|entry| entry.uses_caller_context())
+                        .cloned()
+                        .map(Declaration::Value),
+                );
+            }
+            Declaration::Value(entry) => {
+                if !visited_values.insert(Rc::as_ptr(&entry) as usize) {
+                    continue;
+                }
+                if entry.decl.expr.walk().any(|node| {
+                    matches!(
+                        node,
+                        Expr::Var { name, .. }
+                            if crate::builtins::is_sample_rate_constant_name(name)
+                    )
+                }) {
+                    return true;
+                }
+                pending.extend(
+                    entry
+                        .environment
+                        .defs
+                        .values()
+                        .cloned()
+                        .map(Declaration::Def),
+                );
+                pending.extend(
+                    entry
+                        .environment
+                        .values
+                        .entries
+                        .values()
+                        .filter(|nested| nested.uses_caller_context())
+                        .cloned()
+                        .map(Declaration::Value),
+                );
+            }
+        }
+    }
+
+    false
 }
 
 // Environments form a DAG of both constants and defs. Release it on the heap

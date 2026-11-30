@@ -46,511 +46,43 @@ pub(super) fn reject_forward_const_refs_expr(
     }
 }
 
-pub(super) fn reject_forward_const_refs_decl_type(
-    ty: &Option<DeclType>,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    match ty {
-        Some(DeclType::Array { size, .. }) | Some(DeclType::ArrayGeneric { size, .. }) => {
-            reject_forward_const_refs_expr(size, future_consts, errors);
-        }
-        Some(
-            DeclType::Slice(_) | DeclType::Scalar(_) | DeclType::Generic(_) | DeclType::Tuple(_),
-        )
-        | None => {}
-    }
-}
-
-pub(super) fn reject_forward_const_refs_decl_range(
-    range: &Option<DeclRange>,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    if let Some(range) = range {
-        if let Some(min) = &range.min {
-            reject_forward_const_refs_expr(min, future_consts, errors);
-        }
-        reject_forward_const_refs_expr(&range.max, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_port_decl(
-    decl: &PortDecl,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    reject_forward_const_refs_decl_type(&decl.ty, future_consts, errors);
-    if let Some(default) = &decl.default {
-        reject_forward_const_refs_expr(default, future_consts, errors);
-    }
-    reject_forward_const_refs_decl_range(&decl.range, future_consts, errors);
-    if let Some(smoothing) = &decl.smoothing {
-        reject_forward_const_refs_expr(&smoothing.time_s, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_param_decl(
-    decl: &ParamDecl,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    reject_forward_const_refs_decl_type(&decl.ty, future_consts, errors);
-    if let Some(default) = &decl.default {
-        reject_forward_const_refs_expr(default, future_consts, errors);
-    }
-    reject_forward_const_refs_decl_range(&decl.range, future_consts, errors);
-    for expr in [&decl.control.curve, &decl.control.step]
-        .into_iter()
-        .flatten()
-    {
-        reject_forward_const_refs_expr(expr, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_buffer_type(
-    ty: &Option<BufferType>,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    if let Some(BufferType {
-        channels: BufferChannels::Static(expr),
-        ..
-    }) = ty
-    {
-        reject_forward_const_refs_expr(expr, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_fn_param_type(
-    ty: &Option<FnParamType>,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    match ty {
-        Some(FnParamType::SizedArray { size, .. }) => {
-            reject_forward_const_refs_expr(size, future_consts, errors);
-        }
-        Some(FnParamType::Buffer(buffer_ty))
-        | Some(FnParamType::BufferArray {
-            buffer: buffer_ty, ..
-        }) => {
-            if let BufferChannels::Static(expr) = &buffer_ty.channels {
-                reject_forward_const_refs_expr(expr, future_consts, errors);
-            }
-        }
-        Some(
-            FnParamType::Primitive(_)
-            | FnParamType::Struct(_)
-            | FnParamType::Array(_)
-            | FnParamType::ArrayGeneric(_)
-            | FnParamType::BareBuffer
-            | FnParamType::Tuple(_),
-        )
-        | None => {}
-    }
-}
-
-pub(super) fn reject_forward_const_refs_event_param_type(
-    ty: &EventParamType,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    match ty {
-        EventParamType::Array { size, .. } | EventParamType::GenericArray { size, .. } => {
-            reject_forward_const_refs_expr(size, future_consts, errors);
-        }
-        _ => {}
-    }
-}
-
-pub(super) fn reject_forward_const_refs_field_type(
-    ty: &FieldType,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    if let FieldType::Array(spec) = ty {
-        reject_forward_const_refs_expr(&spec.size, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_return_type(
-    ty: &Option<FnReturnType>,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    match ty {
-        Some(FnReturnType::Array { size, .. }) => {
-            reject_forward_const_refs_expr(size, future_consts, errors);
-        }
-        Some(FnReturnType::Scalar(_) | FnReturnType::Tuple(_)) | None => {}
-    }
-}
-
-pub(super) fn reject_forward_const_refs_assign_target(
-    target: &AssignTarget,
-    target_loc: SourceLoc,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    match target {
-        AssignTarget::Index { base, index } => {
-            reject_forward_const_ref_name(base, target_loc, future_consts, errors);
-            reject_forward_const_refs_expr(index, future_consts, errors);
-        }
-        AssignTarget::IndexedMember { base, .. } => {
-            reject_forward_const_ref_name(base, target_loc, future_consts, errors);
-            target.visit_selectors(|selector| {
-                reject_forward_const_refs_expr(selector, future_consts, errors)
-            });
-        }
-        AssignTarget::Slice {
-            base,
-            selector,
-            channel,
-            start,
-            end,
-        } => {
-            reject_forward_const_ref_name(base, target_loc, future_consts, errors);
-            for coordinate in [selector, channel, start, end].into_iter().flatten() {
-                reject_forward_const_refs_expr(coordinate, future_consts, errors);
-            }
-        }
-        AssignTarget::Var(_) | AssignTarget::Tuple(_) => {}
-    }
-}
-
-pub(super) fn reject_forward_const_refs_stmt(
-    stmt: &Stmt,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    match stmt {
-        Stmt::Assign {
-            target_loc,
-            target,
-            expr,
-            ..
-        } => {
-            reject_forward_const_refs_assign_target(
-                target,
-                target_loc.as_ref().into(),
-                future_consts,
-                errors,
-            );
-            reject_forward_const_refs_expr(expr, future_consts, errors);
-        }
-        Stmt::Expr { expr, .. } | Stmt::Return { expr, .. } => {
-            reject_forward_const_refs_expr(expr, future_consts, errors);
-        }
-        Stmt::Print { values, .. } => {
-            for value in values {
-                reject_forward_const_refs_expr(value, future_consts, errors);
-            }
-        }
-        Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            reject_forward_const_refs_expr(cond, future_consts, errors);
-            for nested in then_branch {
-                reject_forward_const_refs_stmt(nested, future_consts, errors);
-            }
-            for nested in else_branch {
-                reject_forward_const_refs_stmt(nested, future_consts, errors);
-            }
-        }
-        Stmt::For {
-            step,
-            start,
-            end,
-            body,
-            ..
-        } => {
-            if let Some(step) = step {
-                reject_forward_const_refs_expr(step, future_consts, errors);
-            }
-            reject_forward_const_refs_expr(start, future_consts, errors);
-            reject_forward_const_refs_expr(end, future_consts, errors);
-            for nested in body {
-                reject_forward_const_refs_stmt(nested, future_consts, errors);
-            }
-        }
-        Stmt::While { cond, body, .. } => {
-            reject_forward_const_refs_expr(cond, future_consts, errors);
-            for nested in body {
-                reject_forward_const_refs_stmt(nested, future_consts, errors);
-            }
-        }
-        Stmt::Break { .. } | Stmt::Continue { .. } => {}
-    }
-}
-
-pub(super) fn reject_forward_const_refs_function(
-    def: &FunctionDef,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    for param in &def.params {
-        reject_forward_const_refs_fn_param_type(&param.ty, future_consts, errors);
-        if let Some(default) = &param.default {
-            reject_forward_const_refs_expr(default, future_consts, errors);
-        }
-    }
-    reject_forward_const_refs_return_type(&def.return_ty, future_consts, errors);
-    for stmt in &def.body {
-        reject_forward_const_refs_stmt(stmt, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_event(
-    event: &EventDef,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    for param in &event.params {
-        reject_forward_const_refs_event_param_type(&param.ty, future_consts, errors);
-        if let Some(default) = &param.default {
-            reject_forward_const_refs_expr(default, future_consts, errors);
-        }
-    }
-    for stmt in &event.body {
-        reject_forward_const_refs_stmt(stmt, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_delegate(
-    delegate: &DelegateDef,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    for param in &delegate.params {
-        reject_forward_const_refs_event_param_type(&param.ty, future_consts, errors);
-        if let Some(default) = &param.default {
-            reject_forward_const_refs_expr(default, future_consts, errors);
-        }
-    }
-}
-
-pub(super) fn reject_forward_const_refs_when(
-    when: &WhenDef,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    if let Some(index) = &when.target.index {
-        reject_forward_const_refs_expr(index, future_consts, errors);
-    }
-    for stmt in &when.body {
-        reject_forward_const_refs_stmt(stmt, future_consts, errors);
-    }
-}
-
-pub(super) fn reject_forward_const_refs_graph(
-    graph: &GraphBlock,
-    future_consts: &HashSet<String>,
-    errors: &mut Vec<Diagnostic>,
-) {
-    for edge in &graph.edges {
-        reject_forward_const_refs_expr(&edge.source, future_consts, errors);
-        if let Some(delay) = &edge.delay {
-            reject_forward_const_refs_expr(delay, future_consts, errors);
-        }
-        for dest in &edge.dests {
-            if let GraphEndpoint::ProcIndexedField { index, .. } = dest {
-                reject_forward_const_refs_expr(index, future_consts, errors);
-            }
-        }
-    }
-}
-
 pub(super) fn reject_forward_const_refs_in_block(
     block: &Block,
     future_consts: &HashSet<String>,
     errors: &mut Vec<Diagnostic>,
 ) {
-    match block {
-        Block::Ins(ports) | Block::Outs(ports) | Block::KOuts(ports) => {
-            if let Some(count) = &ports.deferred_count {
-                reject_forward_const_refs_expr(count, future_consts, errors);
-            }
-            for decl in &ports.decls {
-                reject_forward_const_refs_port_decl(decl, future_consts, errors);
-            }
-        }
-        Block::Params(params) => {
-            if let Some(count) = &params.deferred_count {
-                reject_forward_const_refs_expr(count, future_consts, errors);
-            }
-            for decl in &params.decls {
-                reject_forward_const_refs_param_decl(decl, future_consts, errors);
-            }
-        }
-        Block::Events(events) => {
-            for event in &events.events {
-                reject_forward_const_refs_event(event, future_consts, errors);
-            }
-        }
-        Block::Delegates(delegates) => {
-            for delegate in &delegates.delegates {
-                reject_forward_const_refs_delegate(delegate, future_consts, errors);
-            }
-        }
-        Block::When(when) => reject_forward_const_refs_when(when, future_consts, errors),
-        Block::Tasks(tasks) => {
-            for task in &tasks.tasks {
-                for stmt in &task.body {
-                    reject_forward_const_refs_stmt(stmt, future_consts, errors);
-                }
-            }
-        }
-        Block::Buffers(buffers) => {
-            if let Some(count) = &buffers.deferred_count {
-                reject_forward_const_refs_expr(count, future_consts, errors);
-            }
-            for decl in &buffers.decls {
-                reject_forward_const_refs_buffer_type(&decl.ty, future_consts, errors);
-            }
-        }
-        Block::Init(init) => {
-            for stmt in &init.body {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-        }
-        Block::Block(block_exec) => {
-            for stmt in &block_exec.pre {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-            if let Some(sample) = &block_exec.sample {
-                if let Some(factor) = &sample.oversample_factor {
-                    reject_forward_const_refs_expr(factor, future_consts, errors);
-                }
-                for stmt in &sample.body {
-                    reject_forward_const_refs_stmt(stmt, future_consts, errors);
-                }
-            }
-            for stmt in &block_exec.post {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-        }
-        Block::Sample(sample) => {
-            if let Some(factor) = &sample.oversample_factor {
-                reject_forward_const_refs_expr(factor, future_consts, errors);
-            }
-            for stmt in &sample.body {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-        }
-        Block::Graph(graph) => {
-            reject_forward_const_refs_graph(graph, future_consts, errors);
-        }
-        Block::Assert(assert_decl) => {
-            reject_forward_const_refs_expr(&assert_decl.expr, future_consts, errors);
-        }
-        Block::Def(def) if !def.is_const => {
-            reject_forward_const_refs_function(def, future_consts, errors);
-        }
-        Block::Struct(struct_def) => {
-            for field in &struct_def.fields {
-                reject_forward_const_refs_field_type(&field.ty, future_consts, errors);
-                if let Some(default) = &field.default {
-                    reject_forward_const_refs_expr(default, future_consts, errors);
-                }
-            }
-            for method in &struct_def.methods {
-                reject_forward_const_refs_function(method, future_consts, errors);
-            }
-        }
-        Block::Proc(proc) => {
-            if let Some(count) = &proc.ins_deferred_count {
-                reject_forward_const_refs_expr(count, future_consts, errors);
-            }
-            if let Some(default_ty) = &proc.ins_deferred_default_ty {
-                let ty = Some(default_ty.clone());
-                reject_forward_const_refs_decl_type(&ty, future_consts, errors);
-            }
-            if let Some(count) = &proc.outs_deferred_count {
-                reject_forward_const_refs_expr(count, future_consts, errors);
-            }
-            if let Some(default_ty) = &proc.outs_deferred_default_ty {
-                let ty = Some(default_ty.clone());
-                reject_forward_const_refs_decl_type(&ty, future_consts, errors);
-            }
-            if let Some(count) = &proc.params_deferred_count {
-                reject_forward_const_refs_expr(count, future_consts, errors);
-            }
-            if let Some(default_ty) = &proc.params_deferred_default_ty {
-                let ty = Some(default_ty.clone());
-                reject_forward_const_refs_decl_type(&ty, future_consts, errors);
-            }
-            if let Some(count) = &proc.buffers_deferred_count {
-                reject_forward_const_refs_expr(count, future_consts, errors);
-            }
-            reject_forward_const_refs_buffer_type(
-                &proc.buffers_deferred_default_ty,
-                future_consts,
-                errors,
-            );
-            for decl in &proc.ins {
-                reject_forward_const_refs_port_decl(decl, future_consts, errors);
-            }
-            for decl in &proc.outs {
-                reject_forward_const_refs_port_decl(decl, future_consts, errors);
-            }
-            for decl in &proc.params {
-                reject_forward_const_refs_param_decl(decl, future_consts, errors);
-            }
-            for decl in &proc.buffers {
-                reject_forward_const_refs_buffer_type(&decl.ty, future_consts, errors);
-            }
-            if let Some(default_ty) = &proc.init.default_ty {
-                let ty = Some(default_ty.clone());
-                reject_forward_const_refs_decl_type(&ty, future_consts, errors);
-            }
-            if let Some(factor) = &proc.sample_oversample_factor {
-                reject_forward_const_refs_expr(factor, future_consts, errors);
-            }
-            for event in &proc.events {
-                reject_forward_const_refs_event(event, future_consts, errors);
-            }
-            for delegate in &proc.delegates {
-                reject_forward_const_refs_delegate(delegate, future_consts, errors);
-            }
-            for when in &proc.whens {
-                reject_forward_const_refs_when(when, future_consts, errors);
-            }
-            for stmt in &proc.init.body {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-            for stmt in &proc.block_pre {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-            for stmt in &proc.sample {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-            for stmt in &proc.block_post {
-                reject_forward_const_refs_stmt(stmt, future_consts, errors);
-            }
-            if let Some(graph) = &proc.graph {
-                reject_forward_const_refs_graph(graph, future_consts, errors);
-            }
-            for task in &proc.tasks {
-                for stmt in &task.body {
-                    reject_forward_const_refs_stmt(stmt, future_consts, errors);
-                }
-            }
-            for def in &proc.local_defs {
-                reject_forward_const_refs_function(def, future_consts, errors);
-            }
-        }
+    if matches!(
+        block,
         Block::Const(_)
-        | Block::Def(_)
-        | Block::Namespace(_)
-        | Block::NamespaceAlias(_)
-        | Block::Enum(_)
-        | Block::Use(_) => {}
+            | Block::Namespace(_)
+            | Block::NamespaceAlias(_)
+            | Block::Enum(_)
+            | Block::Use(_)
+    ) || matches!(block, Block::Def(def) if def.is_const)
+    {
+        return;
     }
+    block.visit_all_exprs(|expr| reject_forward_const_refs_expr(expr, future_consts, errors));
+    block.visit_stmts(|stmt| {
+        if let Stmt::Assign {
+            target, target_loc, ..
+        } = stmt
+        {
+            match target {
+                AssignTarget::Index { base, .. }
+                | AssignTarget::IndexedMember { base, .. }
+                | AssignTarget::Slice { base, .. } => {
+                    reject_forward_const_ref_name(
+                        base,
+                        target_loc.as_ref().into(),
+                        future_consts,
+                        errors,
+                    );
+                }
+                AssignTarget::Var(_) | AssignTarget::Tuple(_) => {}
+            }
+        }
+    });
 }
 
 pub(super) fn reject_const_assignment_target(
@@ -877,6 +409,7 @@ pub(super) fn reject_const_shadowing_in_program(
             | Block::Graph(_)
             | Block::Const(_)
             | Block::Def(_)
+            | Block::Latency(_)
             | Block::Assert(_)
             | Block::Namespace(_)
             | Block::NamespaceAlias(_)
@@ -1036,6 +569,7 @@ pub(super) fn reject_const_assignments_in_program(
             | Block::Buffers(_)
             | Block::Graph(_)
             | Block::Const(_)
+            | Block::Latency(_)
             | Block::Assert(_)
             | Block::Namespace(_)
             | Block::NamespaceAlias(_)
@@ -1061,138 +595,6 @@ pub(super) fn substitute_scalar_const_expr(
         }
         true
     });
-}
-
-pub(super) fn substitute_scalar_const_decl_type(
-    ty: &mut Option<DeclType>,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    match ty {
-        Some(DeclType::Array { size, .. }) | Some(DeclType::ArrayGeneric { size, .. }) => {
-            substitute_scalar_const_expr(size, local_consts);
-        }
-        Some(
-            DeclType::Slice(_) | DeclType::Scalar(_) | DeclType::Generic(_) | DeclType::Tuple(_),
-        )
-        | None => {}
-    }
-}
-
-pub(super) fn substitute_scalar_const_buffer_type(
-    ty: &mut Option<BufferType>,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    if let Some(BufferType {
-        channels: BufferChannels::Static(expr),
-        ..
-    }) = ty
-    {
-        substitute_scalar_const_expr(expr, local_consts);
-    }
-}
-
-pub(super) fn substitute_scalar_const_fn_param_type(
-    ty: &mut Option<FnParamType>,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    match ty {
-        Some(FnParamType::SizedArray { size, .. }) => {
-            substitute_scalar_const_expr(size, local_consts);
-        }
-        Some(FnParamType::Buffer(buffer_ty))
-        | Some(FnParamType::BufferArray {
-            buffer: buffer_ty, ..
-        }) => {
-            if let BufferChannels::Static(expr) = &mut buffer_ty.channels {
-                substitute_scalar_const_expr(expr, local_consts);
-            }
-        }
-        Some(
-            FnParamType::Primitive(_)
-            | FnParamType::Struct(_)
-            | FnParamType::Array(_)
-            | FnParamType::ArrayGeneric(_)
-            | FnParamType::BareBuffer
-            | FnParamType::Tuple(_),
-        )
-        | None => {}
-    }
-}
-
-pub(super) fn substitute_scalar_const_event_param_type(
-    ty: &mut EventParamType,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    match ty {
-        EventParamType::Array { size, .. } | EventParamType::GenericArray { size, .. } => {
-            substitute_scalar_const_expr(size, local_consts);
-        }
-        _ => {}
-    }
-}
-
-pub(super) fn substitute_scalar_const_field_type(
-    ty: &mut FieldType,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    if let FieldType::Array(spec) = ty {
-        substitute_scalar_const_expr(&mut spec.size, local_consts);
-    }
-}
-
-pub(super) fn substitute_scalar_const_return_type(
-    ty: &mut Option<FnReturnType>,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    match ty {
-        Some(FnReturnType::Array { size, .. }) => {
-            substitute_scalar_const_expr(size, local_consts);
-        }
-        Some(FnReturnType::Scalar(_) | FnReturnType::Tuple(_)) | None => {}
-    }
-}
-
-pub(super) fn substitute_scalar_const_decl_range(
-    range: &mut Option<DeclRange>,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    if let Some(range) = range {
-        if let Some(min) = &mut range.min {
-            substitute_scalar_const_expr(min, local_consts);
-        }
-        substitute_scalar_const_expr(&mut range.max, local_consts);
-    }
-}
-
-pub(super) fn substitute_scalar_const_port_decl(
-    decl: &mut PortDecl,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    substitute_scalar_const_decl_type(&mut decl.ty, local_consts);
-    if let Some(default) = &mut decl.default {
-        substitute_scalar_const_expr(default, local_consts);
-    }
-    substitute_scalar_const_decl_range(&mut decl.range, local_consts);
-    if let Some(smoothing) = &mut decl.smoothing {
-        substitute_scalar_const_expr(&mut smoothing.time_s, local_consts);
-    }
-}
-
-pub(super) fn substitute_scalar_const_param_decl(
-    decl: &mut ParamDecl,
-    local_consts: &HashMap<String, TypedConstValue>,
-) {
-    substitute_scalar_const_decl_type(&mut decl.ty, local_consts);
-    if let Some(default) = &mut decl.default {
-        substitute_scalar_const_expr(default, local_consts);
-    }
-    substitute_scalar_const_decl_range(&mut decl.range, local_consts);
-    for expr in [&mut decl.control.curve, &mut decl.control.step]
-        .into_iter()
-        .flatten()
-    {
-        substitute_scalar_const_expr(expr, local_consts);
-    }
 }
 
 pub(super) fn eval_count_shorthand(
@@ -1425,17 +827,23 @@ pub(super) fn expand_proc_count_shorthand(
     );
 }
 
-pub(super) fn proc_options_for_count_expansion(
+pub(super) fn proc_sample_oversample_factor(
     proc: &ProcessorDef,
     options: AnalysisOptions,
-) -> AnalysisOptions {
-    let sample_oversample_factor = validated_sample_oversample_factor(
+) -> usize {
+    validated_sample_oversample_factor(
         proc.sample_oversample_factor.as_ref(),
         options,
         &format!("processor '{}' sample oversample factor", proc.name),
         &mut Vec::new(),
-    );
-    proc_runtime_analysis_options(options, sample_oversample_factor)
+    )
+}
+
+pub(super) fn proc_options_for_count_expansion(
+    proc: &ProcessorDef,
+    options: AnalysisOptions,
+) -> AnalysisOptions {
+    proc_runtime_analysis_options(options, proc_sample_oversample_factor(proc, options))
 }
 
 pub(super) fn coerce_consts_and_expand_counts(

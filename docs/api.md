@@ -355,6 +355,9 @@ Compilation rejects a project-bound asset when reachable Onda code may write it.
 All metadata belongs to the immutable `onda_program_t`. Returned strings and pointers remain valid
 until `onda_program_destroy`. Indices are stable for the program's lifetime.
 
+`onda_program_latency_samples(program)` returns the entry program’s declared latency in host
+samples. The result is zero for an omitted declaration or a null program.
+
 ### Borrowed descriptors
 
 Counts and name-to-index lookups remain available. A single descriptor query returns each
@@ -788,6 +791,7 @@ onda_payload_tensor_info
 onda_format_print_batch
 onda_format_print_batch_into
 onda_init_checked
+onda_program_latency_samples
 onda_input_count
 onda_input_index
 onda_input_info

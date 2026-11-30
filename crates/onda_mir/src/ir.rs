@@ -311,6 +311,8 @@ pub struct StructField {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Interface {
+    #[serde(default)]
+    pub latency_samples: u32,
     pub inputs: Vec<Input>,
     pub outputs: Vec<Output>,
     pub control_outputs: Vec<ControlOutput>,

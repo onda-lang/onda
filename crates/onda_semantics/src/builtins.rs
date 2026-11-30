@@ -149,6 +149,11 @@ pub(crate) fn host_sample_rate_constant_names() -> impl Iterator<Item = &'static
         .map(|constant| constant.name)
 }
 
+pub(crate) fn is_sample_rate_constant_name(name: &str) -> bool {
+    builtin_constant(name)
+        .is_some_and(|constant| constant.value == BuiltinConstantValue::SampleRate)
+}
+
 pub fn is_builtin_constant_name(name: &str) -> bool {
     builtin_constant(name).is_some()
 }

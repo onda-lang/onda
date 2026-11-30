@@ -36,6 +36,10 @@ fn format_program_blocks(program: &Program, include: impl Fn(&Block) -> bool) ->
     out
 }
 
+pub(crate) fn format_latency(expr: &Expr) -> String {
+    format!("latency {}", format_expr(expr))
+}
+
 pub fn format_expr(expr: &Expr) -> String {
     expressions::format(expr)
 }
@@ -71,6 +75,7 @@ pub fn format_namespace_header(namespace: &onda_frontend::NamespaceDecl) -> Stri
 
 fn format_block(block: &Block, indent: usize, out: &mut String) {
     match block {
+        Block::Latency(expr) => push_line(out, indent, &format_latency(expr)),
         Block::Ins(ports) => format_port_block("ins", ports, indent, out),
         Block::Outs(ports) => format_port_block("outs", ports, indent, out),
         Block::KOuts(ports) => format_port_block("kouts", ports, indent, out),
@@ -439,6 +444,9 @@ fn format_proc(proc: &ProcessorDef, indent: usize, out: &mut String) {
             indent + 1,
             out,
         );
+    }
+    if let Some(expr) = &proc.latency {
+        push_line(out, indent + 1, &format_latency(expr));
     }
     if !proc.params.is_empty() || proc.params_deferred_count.is_some() {
         format_param_section(

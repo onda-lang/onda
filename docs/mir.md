@@ -41,6 +41,9 @@ MIR begins after all source-language decisions have been made. A valid MIR progr
 - explicit init, process, and event entry points
 - symbolic host resources rather than native pointers or WebAssembly offsets
 
+The `interface.latency_samples` field carries the entry program’s declared processing delay
+in host samples as a `u32`. Both backends expose this value in processor metadata.
+
 Debug names remain in MIR for dumps and diagnostics, but IDs determine identity.
 
 MIR does not contain LLVM types, LLVM intrinsics, WebAssembly opcodes, ABI pointer widths, target

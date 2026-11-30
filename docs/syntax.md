@@ -84,6 +84,7 @@ per-block work, and per-sample calculations.
 - [Execution options](#execution-options)
   - [Oversampling](#oversampling)
   - [Reinitialization and pinned state](#reinitialization-and-pinned-state)
+  - [Declared latency](#declared-latency)
 - [Tasks](#tasks)
   - [`await` and scheduling](#await-and-scheduling)
   - [Continuations, reset, and reinitialization](#continuations-reset-and-reinitialization)
@@ -2104,8 +2105,8 @@ for the available processors.
 
 ## Execution options
 
-The basic [execution model](#execution-and-state) also supports higher sample rates
-and selective reinitialization of persistent state.
+The basic [execution model](#execution-and-state) also supports higher sample rates,
+selective reinitialization of persistent state, and declared processing latency.
 
 ### Oversampling
 
@@ -2176,6 +2177,42 @@ Proc instances and proc arrays cannot be pinned; their child state owns
 its pin status. Params, inputs, outputs, buffers, locals, aliases, and constants
 cannot be pinned either. `pin` is not valid on a nested assignment or an update
 to an existing binding.
+
+### Declared latency
+
+Use `latency <expr>` once at the top level or inside a `proc` to declare its
+processing delay in host samples (default `0`). The expression must evaluate at
+compile time to an integer in `0..=4294967295`, and may use constants,
+`config const`, `const def`, namespace arguments, generic parameters, `SR`,
+`HOST_SR`, and `BLOCK_SIZE`.
+
+```onda
+import std/convolution
+
+init:
+  conv = std::convolution<256, 4>::BlockConvolver<f32>()
+
+latency conv.latency
+
+graph:
+  in1 >> conv.in1
+  conv.out1 >> out1
+  in1 >>[conv.latency] out2
+```
+
+- Every `init`-bound processor instance exposes a read-only compile-time
+  `.latency` property (including processor arrays like `bank.latency` or
+  `bank[0].latency`, and nested chains like `outer.inner.latency`).
+- `.latency` resolves at the instance's effective sample clock, including
+  inherited oversampling, and can be used in parent `latency` declarations,
+  [delayed graph edges](#edges-and-scheduling), array sizes, defaults, and
+  ordinary expressions (cast explicitly, e.g. `f32(child.latency)`, when
+  converting an `SR`-dependent child latency to float).
+- Inside `latency`, `SR` is the owner's effective sample rate and `HOST_SR` is
+  the host rate—for example, `latency 128 / i32(SR / HOST_SR)` reports `32`
+  host samples at 4× oversampling.
+- Hosts receive the entry declaration on `Main` or the bare program; parent
+  programs compose child latencies explicitly.
 
 ## Tasks
 
@@ -3056,6 +3093,7 @@ peer, so the call uses `f32`. No numeric builtin accepts `bool`.
 | `ins`, `inputs` | [Host input ports](#inputs). |
 | `params`, `kins` | [Host-visible parameters](#parameters). |
 | `outs`, `outputs` | [Audio-rate output ports](#outputs). |
+| `latency` | [Declared processing delay in host samples](#declared-latency). |
 | `kouts` | [Block-rate control output ports](#outputs). |
 | `buffers` | [External host-bound buffers](#external-buffers). |
 | `events`, `event` | [Command handlers for programs and processors](#events-and-delegates). |

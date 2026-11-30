@@ -66,6 +66,8 @@ namespace std::_convolution_core<FFTSize = 256, MaxImpulseLen = 16384>:
     ins<T> 1
     outs<T> 1
 
+    latency HopSize / i32(SR / HOST_SR)
+
     init:
       fft = std::fft<FFTSize>::RealTransform<T>()
       rng = std::random::Rng()
@@ -313,6 +315,8 @@ namespace std::convolution<FFTSize = 256, MaxImpulseLen = 16384>:
   proc BlockConvolver<T>:
     ins<T> 1
     outs<T> 1
+
+    latency HopSize / i32(SR / HOST_SR)
 
     init:
       core = std::_convolution_core<FFTSize, MaxImpulseLen>::BlockConvolver<T>()

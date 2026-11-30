@@ -66,6 +66,7 @@ pub(crate) fn normalize_indexed_member_assignments(program: &mut Program) -> Has
             | Block::Params(_)
             | Block::Buffers(_)
             | Block::Const(_)
+            | Block::Latency(_)
             | Block::Assert(_)
             | Block::Delegates(_)
             | Block::Graph(_)

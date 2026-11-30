@@ -218,6 +218,7 @@ fn mark_syntax(
             Rule::sample_block | Rule::sample_nested_block => {
                 ("sample".len(), Kind::SectionKeyword)
             }
+            Rule::latency_decl => ("latency".len(), Kind::SectionKeyword),
             Rule::array_lit => {
                 let mut elements = pair.into_inner();
                 let packed = !elements.is_empty() && elements.all(short_array_element);

@@ -809,7 +809,8 @@ fn parse_program_item(
     let rule = pair.as_rule();
     let is_entry_section = matches!(
         rule,
-        Rule::ins_block
+        Rule::latency_decl
+            | Rule::ins_block
             | Rule::outs_block
             | Rule::kouts_block
             | Rule::params_block
@@ -838,6 +839,7 @@ fn parse_program_item(
     }
 
     match rule {
+        Rule::latency_decl => blocks.push(Block::Latency(parse_latency(pair)?)),
         Rule::ins_block => blocks.push(Block::Ins(parse_port_block(pair)?)),
         Rule::outs_block => blocks.push(Block::Outs(parse_port_block(pair)?)),
         Rule::kouts_block => blocks.push(Block::KOuts(parse_port_block(pair)?)),

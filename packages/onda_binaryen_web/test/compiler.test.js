@@ -505,6 +505,15 @@ test("preserves explicit state authorship in metadata", () => {
   );
 });
 
+test("exposes declared latency in Wasm processor metadata", () => {
+  const mir = executableMir();
+  mir.interface.latency_samples = 96;
+  const artifact = compileMir(mir);
+  assert.equal(validateProcessorArtifact(artifact).metadata.metadata.latency_samples, 96);
+  mir.interface.latency_samples = -1;
+  assert.throws(() => compileMir(mir), /latency_samples/);
+});
+
 test("preserves signed zero in processor metadata", () => {
   const mir = executableMir();
   mir.interface.params[0].default.data.value = -0;

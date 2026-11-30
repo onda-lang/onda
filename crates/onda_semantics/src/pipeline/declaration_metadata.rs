@@ -281,6 +281,77 @@ pub(super) fn normalize_declaration_metadata(
     );
 }
 
+/// Normalize `init`, `graph`, `when`, `events`, `delegates`, and `local_defs` metadata
+/// after `<instance>.latency` references have been resolved so `const def` calls, defaults,
+/// and array dimensions can consume them.
+pub(super) fn normalize_init_and_graph_metadata(
+    program: &mut Program,
+    artifacts: &mut SemanticConstArtifacts,
+    options: AnalysisOptions,
+    errors: &mut Vec<Diagnostic>,
+) {
+    for block in &mut program.blocks {
+        let lazy_defaults = matches!(block, Block::Proc(_));
+        let deferred_types = match block {
+            Block::Proc(proc) => proc.type_params.iter().cloned().collect(),
+            _ => HashSet::new(),
+        };
+        let mut visitor = Metadata {
+            artifacts,
+            lazy_defaults,
+            deferred_types,
+            options,
+            errors,
+        };
+        match block {
+            Block::Init(init) => visit_stmt_value_exprs(&mut init.body, &mut visitor),
+            Block::Graph(graph) => visit_graph_value_exprs(graph, &mut visitor),
+            Block::Events(events) => {
+                for event in &mut events.events {
+                    visit_event_value_exprs(event, &mut visitor);
+                }
+            }
+            Block::Delegates(delegates) => {
+                for delegate in &mut delegates.delegates {
+                    for param in &mut delegate.params {
+                        visit_event_param(param, &delegate.name, &mut visitor);
+                    }
+                }
+            }
+            Block::When(when) => {
+                if let Some(index) = &mut when.target.index {
+                    visitor.expr(index);
+                }
+            }
+            Block::Proc(proc) => {
+                visitor.options = proc_options_for_count_expansion(proc, options);
+                // Init bindings define persistent processor layout in its declaration context.
+                visit_stmt_value_exprs(&mut proc.init.body, &mut visitor);
+                for event in &mut proc.events {
+                    visit_event_value_exprs(event, &mut visitor);
+                }
+                for delegate in &mut proc.delegates {
+                    for param in &mut delegate.params {
+                        visit_event_param(param, &delegate.name, &mut visitor);
+                    }
+                }
+                for when in &mut proc.whens {
+                    if let Some(index) = &mut when.target.index {
+                        visitor.expr(index);
+                    }
+                }
+                if let Some(graph) = &mut proc.graph {
+                    visit_graph_value_exprs(graph, &mut visitor);
+                }
+                for def in &mut proc.local_defs {
+                    visit_function_signature(def, &mut visitor);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn visit_decl_type(ty: Option<&mut DeclType>, visitor: &mut Metadata) {
     if let Some(DeclType::Array { size, .. } | DeclType::ArrayGeneric { size, .. }) = ty {
         visitor.dimension(size);
@@ -557,23 +628,7 @@ fn visit_block_metadata(block: &mut Block, visitor: &mut Metadata) {
                 visitor.dimension(size);
             }
         }
-        Block::Events(events) => {
-            for event in &mut events.events {
-                visit_event_value_exprs(event, visitor);
-            }
-        }
-        Block::Delegates(delegates) => {
-            for delegate in &mut delegates.delegates {
-                for param in &mut delegate.params {
-                    visit_event_param(param, &delegate.name, visitor);
-                }
-            }
-        }
-        Block::When(when) => {
-            if let Some(index) = &mut when.target.index {
-                visitor.expr(index);
-            }
-        }
+        Block::Events(_) | Block::Delegates(_) | Block::When(_) | Block::Latency(_) => {}
         Block::Assert(assertion) => visitor.expr(&mut assertion.expr),
         Block::Proc(proc) => {
             if let Some(factor) = &mut proc.sample_oversample_factor {
@@ -606,27 +661,6 @@ fn visit_block_metadata(block: &mut Block, visitor: &mut Metadata) {
                 if let Some(size) = &mut decl.array_size {
                     visitor.dimension(size);
                 }
-            }
-            // Init bindings define persistent processor layout in its declaration context.
-            visit_stmt_value_exprs(&mut proc.init.body, visitor);
-            for event in &mut proc.events {
-                visit_event_value_exprs(event, visitor);
-            }
-            for delegate in &mut proc.delegates {
-                for param in &mut delegate.params {
-                    visit_event_param(param, &delegate.name, visitor);
-                }
-            }
-            for when in &mut proc.whens {
-                if let Some(index) = &mut when.target.index {
-                    visitor.expr(index);
-                }
-            }
-            if let Some(graph) = &mut proc.graph {
-                visit_graph_value_exprs(graph, visitor);
-            }
-            for def in &mut proc.local_defs {
-                visit_function_signature(def, visitor);
             }
         }
         Block::Struct(def) => {
@@ -690,7 +724,6 @@ fn visit_block_metadata(block: &mut Block, visitor: &mut Metadata) {
                 visitor.expr(factor);
             }
         }
-        Block::Graph(graph) => visit_graph_value_exprs(graph, visitor),
         Block::Buffers(buffers) => {
             if let Some(count) = &mut buffers.deferred_count {
                 visitor.expr(count);
@@ -703,8 +736,9 @@ fn visit_block_metadata(block: &mut Block, visitor: &mut Metadata) {
                 }
             }
         }
-        Block::Init(init) => visit_stmt_value_exprs(&mut init.body, visitor),
-        Block::Tasks(_)
+        Block::Init(_)
+        | Block::Graph(_)
+        | Block::Tasks(_)
         | Block::Namespace(_)
         | Block::NamespaceAlias(_)
         | Block::Enum(_)

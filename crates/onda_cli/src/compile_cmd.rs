@@ -322,6 +322,7 @@ fn print_declared_table(label: &str, entries: &[CliDeclaredIo]) {
 }
 
 fn print_program_meta(typed: &TypedProgram) {
+    println!("latency: {} host samples", typed.latency_samples);
     let ins = build_declared_ports(typed, &typed.ins, &typed.in_types, &typed.in_arrays);
     let outs = build_declared_ports(typed, &typed.outs, &typed.out_types, &typed.out_arrays);
     let params = build_declared_params(typed);

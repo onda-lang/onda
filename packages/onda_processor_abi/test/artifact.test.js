@@ -31,6 +31,23 @@ import {
 
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 
+test("validates declared latency_samples in processor metadata", () => {
+  const descriptor = JSON.parse(readFileSync(
+    new URL("./fixtures/processor-descriptor-v7.json", import.meta.url), "utf8",
+  ));
+  assert.equal(validateProcessorMetadata(descriptor).metadata.latency_samples, 0);
+  const withLatency = (latency_samples) => ({
+    ...descriptor,
+    metadata: { ...descriptor.metadata, latency_samples },
+  });
+  for (const samples of [0, 128, 0xffff_ffff]) {
+    assert.equal(validateProcessorMetadata(withLatency(samples)).metadata.latency_samples, samples);
+  }
+  for (const invalid of [-1, 0x1_0000_0000, 1.5, null, undefined]) {
+    assert.throws(() => validateProcessorMetadata(withLatency(invalid)), /latency_samples/);
+  }
+});
+
 test("validates the descriptor fixture shared with the Rust schema", () => {
   const fixture = JSON.parse(readFileSync(
     new URL("./fixtures/processor-descriptor-v7.json", import.meta.url),
@@ -818,6 +835,7 @@ function metadata() {
       },
     },
     metadata: {
+      latency_samples: 0,
       states: [],
       inputs: [],
       outputs: [],

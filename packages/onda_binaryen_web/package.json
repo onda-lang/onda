@@ -1,6 +1,6 @@
 {
   "name": "@onda-lang/binaryen-web",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "type": "module",
   "description": "Binaryen backend for versioned Onda MIR in browsers and Node.js",
   "license": "Apache-2.0",
@@ -46,7 +46,7 @@
     "verify-mir": "node ./scripts/verify-mir.mjs"
   },
   "dependencies": {
-    "@onda-lang/processor-abi": "0.9.3",
+    "@onda-lang/processor-abi": "0.9.4",
     "binaryen": "132.0.0"
   },
   "publishConfig": {

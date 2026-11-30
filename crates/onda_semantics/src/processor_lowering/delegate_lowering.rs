@@ -2602,6 +2602,7 @@ fn delegate_validation_program(program: &Program) -> Program {
                 // their calls. In particular, cloning constant declarations can
                 // duplicate large array literals solely for this validation pass.
                 Block::Const(_)
+                | Block::Latency(_)
                 | Block::Assert(_)
                 | Block::Namespace(_)
                 | Block::NamespaceAlias(_)

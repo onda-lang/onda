@@ -75,6 +75,7 @@ pub(crate) fn build_mir_aot_metadata(
         param_size_bytes,
         param_align_bytes,
     );
+    descriptor.metadata.latency_samples = program.interface.latency_samples;
     descriptor.metadata.source_files = program
         .source_files
         .iter()
@@ -219,6 +220,7 @@ fn build_aot_metadata_from_descriptors(
             print_record_header_size_bytes: onda_processor_abi::PRINT_RECORD_HEADER_SIZE,
         },
         metadata: AotProgramMetadata {
+            latency_samples: 0,
             source_files: Vec::new(),
             log_sites: Vec::new(),
             inputs: metadata.inputs.iter().map(map_io_metadata).collect(),

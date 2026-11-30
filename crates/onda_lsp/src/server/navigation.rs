@@ -509,6 +509,7 @@ struct ProcInfo {
     outs: HashMap<String, usize>,
     params: HashMap<String, usize>,
     init: Option<usize>,
+    latency: Option<usize>,
     events: HashMap<String, usize>,
     delegates: HashMap<String, usize>,
     buffers: HashMap<String, usize>,
@@ -587,6 +588,7 @@ impl NavigationIndex {
                 index.collect_block(block, "");
             }
             index.rebuild_namespace_members();
+            index.prune_shadowed_proc_latencies(&expanded);
             // Imported implementation scopes are not lexically visible in the
             // current document. Scope indexing therefore stays tied to the
             // original parsed program.
@@ -817,6 +819,37 @@ impl NavigationIndex {
             private: false,
         });
         info.init = Some(init_idx);
+        let has_latency_member = proc_def
+            .ins
+            .iter()
+            .chain(&proc_def.outs)
+            .any(|decl| decl.name == "latency")
+            || proc_def.params.iter().any(|decl| decl.name == "latency")
+            || proc_def.buffers.iter().any(|decl| decl.name == "latency")
+            || proc_def.events.iter().any(|event| event.name == "latency")
+            || proc_def
+                .delegates
+                .iter()
+                .any(|delegate| delegate.name == "latency");
+        if !has_latency_member {
+            let (detail, span) = match &proc_def.latency {
+                Some(expr) => (
+                    crate::formatting::format_latency(expr),
+                    expr.loc().span(),
+                ),
+                None => ("latency 0 (host samples)".to_owned(), proc_def.loc.clone()),
+            };
+            let latency_idx = self.add_definition(DefinitionInfo {
+                name: "latency".to_owned(),
+                full_name: namespace_join(&full_name, "latency"),
+                kind: DefinitionKind::Const,
+                detail,
+                span: span.clone(),
+                file_key: file_key_for_span(span),
+                private: false,
+            });
+            info.latency = Some(latency_idx);
+        }
         for decl in &proc_def.ins {
             let idx =
                 self.add_port_definition(&full_name, decl, DefinitionKind::Port, "proc input");
@@ -890,6 +923,50 @@ impl NavigationIndex {
         }
         self.procs.insert(full_name, info);
         def_idx
+    }
+
+    fn prune_shadowed_proc_latencies(&mut self, program: &Program) {
+        for block in &program.blocks {
+            match block {
+                Block::Proc(proc_def) => self.prune_shadowed_proc_latency("", proc_def),
+                Block::Namespace(ns) => self.prune_shadowed_namespace_proc_latencies("", ns),
+                _ => {}
+            }
+        }
+    }
+
+    fn prune_shadowed_namespace_proc_latencies(&mut self, parent: &str, ns: &NamespaceDecl) {
+        let full_name = namespace_join(parent, &ns.name);
+        for item in &ns.items {
+            match item {
+                NamespaceItem::Proc(proc_def) => {
+                    self.prune_shadowed_proc_latency(&full_name, proc_def);
+                }
+                NamespaceItem::Namespace(child) => {
+                    self.prune_shadowed_namespace_proc_latencies(&full_name, child);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn prune_shadowed_proc_latency(&mut self, namespace: &str, proc_def: &ProcessorDef) {
+        let mut instances = HashMap::new();
+        self.collect_stmt_scope_instances_unfiltered(
+            &proc_def.init.body,
+            namespace,
+            true,
+            &mut instances,
+        );
+        let has_child_proc_latency = instances
+            .get("latency")
+            .is_some_and(|instance| self.procs.contains_key(&instance.type_name));
+        if has_child_proc_latency {
+            let full_name = namespace_join(namespace, &proc_def.name);
+            if let Some(info) = self.procs.get_mut(&full_name) {
+                info.latency = None;
+            }
+        }
     }
 
     fn add_struct_definition(&mut self, namespace: &str, struct_def: &StructDef) -> usize {
@@ -1393,6 +1470,9 @@ impl NavigationIndex {
                 Block::Sample(sample) => {
                     extend_span(&mut span, sample.loc.clone());
                     stmt_regions.push((sample.loc.clone(), sample.body.as_slice(), false));
+                }
+                Block::Latency(expr) => {
+                    extend_span(&mut span, expr.loc().span());
                 }
                 Block::Graph(graph) => {
                     extend_span(&mut span, graph.loc.clone());
@@ -2757,6 +2837,9 @@ impl NavigationIndex {
             if let Some(idx) = proc_info.delegates.get(member) {
                 return self.definitions.get(*idx);
             }
+            if member == "latency" {
+                return proc_info.latency.and_then(|idx| self.definitions.get(idx));
+            }
         } else if let Some(struct_info) = self.structs.get(&instance.type_name) {
             if let Some(idx) = struct_info
                 .fields
@@ -3058,6 +3141,13 @@ fn document_symbol_for_block(block: &Block, source: &str) -> Option<Value> {
                 children,
             ))
         }
+        Block::Latency(expr) => Some(document_symbol(
+            "latency",
+            SYMBOL_KIND_CONSTANT,
+            expr.loc().span(),
+            source,
+            vec![],
+        )),
         Block::Init(init) => Some(document_symbol(
             "init",
             SYMBOL_KIND_METHOD,
@@ -3154,6 +3244,15 @@ fn document_symbol_for_proc(proc_def: &ProcessorDef, source: &str) -> Value {
             vec![],
         )
     }));
+    if let Some(expr) = &proc_def.latency {
+        children.push(document_symbol(
+            "latency",
+            SYMBOL_KIND_CONSTANT,
+            expr.loc().span(),
+            source,
+            vec![],
+        ));
+    }
     children.extend(proc_def.params.iter().map(|decl| {
         document_symbol(
             &decl.name,

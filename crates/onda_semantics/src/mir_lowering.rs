@@ -991,6 +991,7 @@ fn populate_interface(
     mir: &mut onda_mir::Program,
     globals: &mut RuntimeGlobals,
 ) -> Result<(), Vec<MirLoweringError>> {
+    mir.interface.latency_samples = program.latency_samples;
     let mut errors = Vec::new();
     let mut index = 0;
     while index < program.ins.len() {

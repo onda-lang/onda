@@ -576,6 +576,94 @@ sample:
 }
 
 #[test]
+fn member_completion_hides_synthetic_latency_when_child_proc_is_named_latency() {
+    let source = r#"proc Child:
+  latency 12
+  sample:
+    out1 = in1
+
+proc Outer:
+  init:
+    latency = Child()
+  sample:
+    out1 = latency(in1)
+
+init:
+  o = Outer()
+  c = Child()
+sample:
+  out1 = o.latency(in1) + c(in1)
+"#;
+    let index = index_at(source, "o.latency", "o".len());
+    let outer_labels = labels(index.member_items("o", ""));
+    assert!(
+        !outer_labels.iter().any(|label| label == "latency"),
+        "synthetic latency property should be hidden when child proc is named 'latency': {outer_labels:?}"
+    );
+    let child_labels = labels(index.member_items("c", ""));
+    assert!(
+        child_labels.iter().any(|label| label == "latency"),
+        "ordinary proc should still expose latency property completion: {child_labels:?}"
+    );
+
+    let alias_source = r#"proc Child:
+  latency 12
+  sample:
+    out1 = in1
+
+proc Outer:
+  init:
+    c = Child()
+    latency = c
+  sample:
+    out1 = latency(in1)
+
+init:
+  o = Outer()
+sample:
+  out1 = o.latency(in1)
+"#;
+    let alias_index = index_at(alias_source, "o.latency", "o".len());
+    let alias_labels = labels(alias_index.member_items("o", ""));
+    assert!(
+        !alias_labels.iter().any(|label| label == "latency"),
+        "aliased child proc named 'latency' should also hide synthetic latency completion: {alias_labels:?}"
+    );
+
+    for ordered_source in [
+        r#"proc Stage:
+  latency 64
+  sample:
+    out1 = in1
+
+latency stage.latency
+init:
+  stage = Stage()
+sample:
+  out1 = stage(in1)
+"#,
+        r#"proc Stage:
+  latency 64
+  sample:
+    out1 = in1
+
+init:
+  stage = Stage()
+sample:
+  out1 = stage(in1)
+latency stage.latency
+"#,
+    ] {
+        let index = index_at(ordered_source, "stage.latency", "stage.".len());
+        let stage_labels = labels(index.member_items("stage", ""));
+        assert!(
+            stage_labels.iter().any(|label| label == "latency"),
+            "top-level latency outside init..sample should complete init proc members: {stage_labels:?}"
+        );
+    }
+}
+
+#[test]
 fn member_completion_includes_builtin_and_lookup_methods_for_buffers() {
     let source = r#"buffers:
   src: f32[]

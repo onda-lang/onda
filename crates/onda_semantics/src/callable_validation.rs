@@ -381,6 +381,7 @@ pub(crate) fn validate_owner_callable_bindings(program: &Program, errors: &mut V
             | Block::Params(_)
             | Block::Const(_)
             | Block::Buffers(_)
+            | Block::Latency(_)
             | Block::Assert(_)
             | Block::Namespace(_)
             | Block::NamespaceAlias(_)

@@ -539,6 +539,10 @@ export class MirCompilerCore {
     if (!mir.interface || typeof mir.interface !== "object") {
       this.fail("MIR field 'interface' must be an object");
     }
+    const latency = mir.interface.latency_samples;
+    if (latency !== undefined && (!Number.isInteger(latency) || latency < 0 || latency > 0xffff_ffff)) {
+      this.fail("MIR interface field 'latency_samples' must be an unsigned 32-bit integer");
+    }
     for (const field of [
       "inputs",
       "outputs",

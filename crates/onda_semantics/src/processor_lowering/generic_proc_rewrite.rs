@@ -419,6 +419,9 @@ pub(crate) fn validate_generic_proc_template_forwarded_type_args(
             errors,
         );
     }
+    if let Some(latency) = &proc.latency {
+        validate_expr_type_args(latency, &allowed, proc, "latency", errors);
+    }
     if let Some(factor) = &proc.sample_oversample_factor {
         validate_expr_type_args(factor, &allowed, proc, "oversample factor", errors);
     }

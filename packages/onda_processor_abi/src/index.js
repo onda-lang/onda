@@ -253,6 +253,10 @@ export function validateProcessorMetadata(metadata, expectedKind = null) {
   if (!metadata.metadata || typeof metadata.metadata !== "object") {
     throw new OndaArtifactError("metadata payload must be an object");
   }
+  const latency = metadata.metadata.latency_samples;
+  if (!Number.isInteger(latency) || latency < 0 || latency > 0xffff_ffff) {
+    throw new OndaArtifactError("metadata.latency_samples must be an unsigned 32-bit integer");
+  }
   for (const field of [
     "states",
     "inputs",

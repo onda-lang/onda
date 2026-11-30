@@ -214,6 +214,7 @@ fn collect_global_value_names(blocks: &[Block]) -> HashSet<String> {
             | Block::NamespaceAlias(_)
             | Block::Use(_)
             | Block::Const(_)
+            | Block::Latency(_)
             | Block::Assert(_)
             | Block::Proc(_)
             | Block::Enum(_)
@@ -710,6 +711,16 @@ fn validate_template_proc_refs(
             state,
             &proc_scope,
             "processor parameter range",
+            errors,
+        );
+    }
+    if let Some(latency) = &proc.latency {
+        validate_template_expr_refs(
+            latency,
+            current_ns,
+            state,
+            &proc_scope,
+            "processor latency",
             errors,
         );
     }
@@ -2895,6 +2906,19 @@ fn rewrite_block_namespace_refs(
                 }
             }
         }
+        Block::Latency(expr) => {
+            let global_scope = RewriteNameScope::from_names(state.global_value_names.clone());
+            rewrite_expr_scoped(
+                expr,
+                current_ns,
+                template_consts,
+                options,
+                state,
+                generated,
+                errors,
+                &global_scope,
+            );
+        }
         Block::Assert(assert_decl) => {
             rewrite_expr(
                 &mut assert_decl.expr,
@@ -3181,6 +3205,18 @@ fn rewrite_block_namespace_refs(
                 errors,
                 &mut block_scope,
             );
+            if let Some(latency) = &mut p.latency {
+                rewrite_expr_scoped(
+                    latency,
+                    current_ns,
+                    &proc_template_consts,
+                    options,
+                    state,
+                    generated,
+                    errors,
+                    &init_scope,
+                );
+            }
             if let Some(os) = &mut p.sample_oversample_factor {
                 rewrite_expr(
                     os,

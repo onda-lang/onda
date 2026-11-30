@@ -330,3 +330,15 @@ fn reports_compiler_syntax_diagnostics_at_the_authored_location() {
         "sample:\n  out1 = -9223372036854775808\n"
     );
 }
+
+#[test]
+fn preserves_space_after_latency_keyword_before_grouped_expressions() {
+    assert_eq!(
+        formatted("latency (1+2)*4\nsample:\n  out1=in1"),
+        "latency (1 + 2) * 4\nsample:\n  out1 = in1\n"
+    );
+    assert_eq!(
+        formatted("proc Stage:\n  latency (a+b)\n  sample:\n    out1=in1"),
+        "proc Stage:\n  latency (a + b)\n  sample:\n    out1 = in1\n"
+    );
+}

@@ -93,6 +93,8 @@ Check a program for syntax and semantic errors:
 onda compile examples/basic/sine.onda
 ```
 
+Add `--meta` to see the entry latency in host samples alongside ports and parameters.
+
 To inspect a graph or generated LLVM IR:
 
 ```bash

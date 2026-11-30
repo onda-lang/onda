@@ -1399,6 +1399,7 @@ proc TimeDomainConvolver<T>:
 proc BlockConvolver<T>:
   ins<T> 1
   outs<T> 1
+  latency HopSize / i32(SR / HOST_SR)
   events:
     set_offset(value: i32 = -1):
     set_impulse(values: T[]):

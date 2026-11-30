@@ -325,6 +325,9 @@ fn collect_top_level_runtime_sections<'a>(blocks: &[&'a Block]) -> TopLevelRunti
                 extend_runtime_owner_span(&mut sections.span, tasks.loc.clone());
                 sections.tasks.extend(tasks.tasks.iter());
             }
+            Block::Latency(expr) => {
+                extend_runtime_owner_span(&mut sections.span, expr.loc().span());
+            }
             Block::Graph(graph) => {
                 extend_runtime_owner_span(&mut sections.span, graph.loc.clone());
             }

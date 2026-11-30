@@ -53,7 +53,10 @@ fn remap_proc_ctor_assign_for_array_slot(
     stmt
 }
 
-fn top_level_sample_oversample_factor(program: &Program, options: AnalysisOptions) -> usize {
+pub(crate) fn top_level_sample_oversample_factor(
+    program: &Program,
+    options: AnalysisOptions,
+) -> usize {
     let factor_expr = program.blocks.iter().find_map(|block| match block {
         Block::Sample(sample) => sample.oversample_factor.as_ref(),
         Block::Block(exec) => exec

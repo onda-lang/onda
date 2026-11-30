@@ -1,6 +1,6 @@
 const sectionWords = new Set([
   "ins", "inputs", "outs", "outputs", "params", "kins", "kouts",
-  "buffers", "events", "delegates", "init", "block", "sample", "graph",
+  "buffers", "events", "delegates", "init", "block", "sample", "graph", "latency",
 ]);
 const declarationWords = new Set([
   "const", "def", "event", "delegate", "proc", "processor", "struct", "namespace",

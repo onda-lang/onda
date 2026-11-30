@@ -82,6 +82,112 @@ sample:
 }
 
 #[test]
+fn proc_instance_latency_has_hover_and_definition() {
+    let source = r#"proc Stage:
+  latency 64
+  sample:
+    out1 = in1
+
+proc Plain:
+  sample:
+    out1 = in1
+
+init:
+  stage = Stage()
+  plain = Plain()
+latency stage.latency + plain.latency
+sample:
+  out1 = stage(plain(in1))
+"#;
+    let hover = hover_at(source, "stage.latency", "stage.".len() + 1).expect("stage.latency hover");
+    let markdown = hover["contents"]["value"].as_str().expect("hover markdown");
+    assert!(markdown.contains("latency 64"), "{markdown}");
+
+    let def =
+        definition_at(source, "stage.latency", "stage.".len() + 1).expect("stage.latency def");
+    assert_eq!(def["range"]["start"]["line"], 1);
+
+    let plain_hover =
+        hover_at(source, "plain.latency", "plain.".len() + 1).expect("plain.latency hover");
+    let plain_md = plain_hover["contents"]["value"]
+        .as_str()
+        .expect("plain hover markdown");
+    assert!(plain_md.contains("latency 0"), "{plain_md}");
+
+    let event_source = r#"proc WithEvent:
+  event latency(samples: i32):
+    x = samples
+  sample:
+    out1 = in1
+
+init:
+  p = WithEvent()
+event trigger():
+  p.latency(16)
+sample:
+  out1 = p(in1)
+"#;
+    let event_def =
+        definition_at(event_source, "p.latency(16)", "p.".len() + 1).expect("event latency def");
+    assert_eq!(event_def["range"]["start"]["line"], 1);
+
+    let child_proc_source = r#"proc Child:
+  latency 12
+  sample:
+    out1 = in1
+
+proc Outer:
+  init:
+    latency = Child()
+  sample:
+    out1 = latency(in1)
+
+init:
+  o = Outer()
+sample:
+  out1 = o.latency(in1)
+"#;
+    assert!(
+        hover_at(child_proc_source, "o.latency(in1)", "o.".len() + 1).is_none(),
+        "child proc named 'latency' should not receive synthetic latency 0 hover"
+    );
+
+    for ordered_source in [
+        r#"proc Stage:
+  latency 64
+  sample:
+    out1 = in1
+
+latency stage.latency
+init:
+  stage = Stage()
+sample:
+  out1 = stage(in1)
+"#,
+        r#"proc Stage:
+  latency 64
+  sample:
+    out1 = in1
+
+init:
+  stage = Stage()
+sample:
+  out1 = stage(in1)
+latency stage.latency
+"#,
+    ] {
+        let hover = hover_at(ordered_source, "stage.latency", "stage.".len() + 1)
+            .expect("stage.latency hover outside init..sample");
+        let markdown = hover["contents"]["value"].as_str().expect("hover markdown");
+        assert!(markdown.contains("latency 64"), "{markdown}");
+
+        let def = definition_at(ordered_source, "stage.latency", "stage.".len() + 1)
+            .expect("stage.latency def outside init..sample");
+        assert_eq!(def["range"]["start"]["line"], 1);
+    }
+}
+
+#[test]
 fn hides_proc_local_defs_from_external_member_navigation() {
     let source = r#"proc Voice:
   outs:

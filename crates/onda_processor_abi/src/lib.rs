@@ -311,6 +311,7 @@ pub struct RuntimeInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgramMetadata {
+    pub latency_samples: u32,
     pub source_files: Vec<SourceFileMetadata>,
     pub log_sites: Vec<LogSiteMetadata>,
     pub inputs: Vec<IoMetadata>,

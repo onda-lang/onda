@@ -992,6 +992,9 @@ const onda_buffer_array_info_t* onda_buffer_array_info(const onda_program_t* pro
 const onda_message_info_t* onda_event_info(const onda_program_t* program, int32_t index);
 const onda_message_info_t* onda_delegate_info(const onda_program_t* program, int32_t index);
 
+/* Declared program latency in host samples. Returns zero if omitted or program is NULL. */
+uint32_t onda_program_latency_samples(const onda_program_t* program);
+
 int onda_input_count(const onda_program_t* program);
 int onda_output_count(const onda_program_t* program);
 int onda_control_output_count(const onda_program_t* program);

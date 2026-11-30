@@ -64,6 +64,7 @@
     "print_record_header_size_bytes": 12
   },
   "metadata": {
+    "latency_samples": 0,
     "source_files": [],
     "log_sites": [],
     "inputs": [

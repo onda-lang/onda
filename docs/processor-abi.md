@@ -60,6 +60,9 @@ as the object or module; storage layouts can differ between targets and compilat
 
 ## Logical processor interface
 
+The descriptor field `metadata.latency_samples` gives the entry program’s declared latency in
+host samples as a `u32` (default `0`).
+
 The signatures below use `Ptr`, an abstract pointer to host-owned storage. `i32` arguments are
 signed 32-bit values. Public LLVM entry points use the target's C calling convention; complete core
 WebAssembly modules use ordinary core-Wasm function calls.

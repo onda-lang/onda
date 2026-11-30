@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod ast_traversal;
 pub mod diagnostics;
 pub mod expr_traversal;
 pub mod parser;

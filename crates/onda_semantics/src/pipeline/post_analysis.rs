@@ -145,7 +145,8 @@ pub(super) fn requires_entry_sample(program: &Program) -> bool {
     program.blocks.iter().any(|block| {
         matches!(
             block.kind(),
-            BlockKind::Ins
+            BlockKind::Latency
+                | BlockKind::Ins
                 | BlockKind::Outs
                 | BlockKind::KOuts
                 | BlockKind::Params

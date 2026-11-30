@@ -1697,6 +1697,7 @@ export class MirCompiler extends MirCompilerLowering {
         print_record_header_size_bytes: PRINT_RECORD_HEADER_SIZE,
       },
       metadata: {
+        latency_samples: this.mir.interface.latency_samples ?? 0,
         source_files: (this.mir.source_files ?? []).map((file) => ({
           path: file.path,
         })),

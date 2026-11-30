@@ -27,6 +27,11 @@ impl JitProgram {
         self.compiled.mir()
     }
 
+    #[cfg(feature = "llvm-orc")]
+    pub fn latency_samples(&self) -> u32 {
+        self.compiled.mir().interface.latency_samples
+    }
+
     pub fn required_in_channels(&self) -> usize {
         self.inputs
             .iter()

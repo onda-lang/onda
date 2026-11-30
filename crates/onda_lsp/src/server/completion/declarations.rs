@@ -76,47 +76,7 @@ impl CompletionIndex {
 
     pub(super) fn collect_proc(&mut self, namespace: &str, proc_def: &ProcessorDef) {
         let full_name = namespace_join(namespace, &proc_def.name);
-        let info = ProcInfo {
-            name: full_name.clone(),
-            type_params: proc_def.type_params.clone(),
-            ins: proc_port_names(&proc_def.ins, proc_def.ins_deferred_count.as_ref(), "in"),
-            outs: proc_port_names(
-                &proc_def.outs,
-                proc_def.outs_deferred_count.as_ref(),
-                proc_output_prefix(proc_def),
-            ),
-            params: proc_def
-                .params
-                .iter()
-                .map(|decl| ProcParamInfo {
-                    name: decl.name.clone(),
-                    private: decl.private,
-                    signature: format_proc_param_signature(decl),
-                })
-                .chain(proc_deferred_param_infos(
-                    &proc_def.params,
-                    proc_def.params_deferred_count.as_ref(),
-                ))
-                .collect(),
-            events: proc_def.events.iter().map(event_info_from_def).collect(),
-            delegates: proc_def
-                .delegates
-                .iter()
-                .map(delegate_info_from_def)
-                .collect(),
-            buffers: proc_def
-                .buffers
-                .iter()
-                .map(|decl| ProcBufferInfo {
-                    name: decl.name.clone(),
-                    signature: format_buffer_arg_signature(decl),
-                })
-                .chain(proc_deferred_buffer_infos(
-                    &proc_def.buffers,
-                    proc_def.buffers_deferred_count.as_ref(),
-                ))
-                .collect(),
-        };
+        let info = proc_info_from_def(&full_name, proc_def);
         self.procs.insert(full_name.clone(), info.clone());
         self.push_symbol(SymbolInfo {
             label: proc_def.name.clone(),

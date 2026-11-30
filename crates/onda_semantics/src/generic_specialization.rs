@@ -171,7 +171,7 @@ fn substitute_call_type_args_with_bindings_expr_in_scope(
                 name,
                 type_args,
                 args,
-                ..
+                loc,
             } => {
                 for type_arg in type_args.iter_mut() {
                     if let CallTypeArg::Generic(param) = type_arg {
@@ -197,7 +197,7 @@ fn substitute_call_type_args_with_bindings_expr_in_scope(
                     if let Some(bound) = scope.bindings.get(name).copied() {
                         let arg_expr = args.remove(0).expr;
                         *expr = Expr::Cast {
-                            loc: Default::default(),
+                            loc: loc.clone(),
                             to: bound,
                             expr: Box::new(arg_expr),
                         };
@@ -838,6 +838,30 @@ pub(crate) struct ChildProcInstance {
     pub(crate) is_array: bool,
 }
 
+pub(crate) fn direct_proc_instance_from_expr(
+    expr: &Expr,
+    proc_names: &HashSet<String>,
+) -> Option<ChildProcInstance> {
+    match expr {
+        Expr::UserCall {
+            name: proc_name, ..
+        } if proc_names.contains(proc_name) => Some(ChildProcInstance {
+            proc_name: proc_name.clone(),
+            is_array: false,
+        }),
+        Expr::ArrayCtor { spec, .. } => match &spec.elem {
+            ArrayElemType::Struct(proc_name) if proc_names.contains(proc_name) => {
+                Some(ChildProcInstance {
+                    proc_name: proc_name.clone(),
+                    is_array: true,
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn child_proc_instances(
     init: &[Stmt],
     proc_names: &HashSet<String>,
@@ -852,26 +876,8 @@ pub(crate) fn child_proc_instances(
         else {
             continue;
         };
-        let resolved = match expr {
-            Expr::UserCall {
-                name: proc_name, ..
-            } if proc_names.contains(proc_name) => Some((proc_name.clone(), false)),
-            Expr::ArrayCtor { spec, .. } => match &spec.elem {
-                ArrayElemType::Struct(proc_name) if proc_names.contains(proc_name) => {
-                    Some((proc_name.clone(), true))
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some((proc_name, is_array)) = resolved {
-            instances.insert(
-                instance.clone(),
-                ChildProcInstance {
-                    proc_name,
-                    is_array,
-                },
-            );
+        if let Some(child) = direct_proc_instance_from_expr(expr, proc_names) {
+            instances.insert(instance.clone(), child);
         }
     }
     instances

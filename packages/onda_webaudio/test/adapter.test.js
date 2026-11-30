@@ -133,6 +133,7 @@ function artifact() {
         events: [],
       },
       metadata: {
+        latency_samples: 0,
         states: [],
         inputs: [port("in1", 2)],
         outputs: [port("out1", 1)],

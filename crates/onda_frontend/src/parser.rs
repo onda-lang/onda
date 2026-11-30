@@ -63,6 +63,7 @@ pub const LANGUAGE_KEYWORDS: &[&str] = &[
     "block",
     "sample",
     "graph",
+    "latency",
     "config",
     "const",
     "def",

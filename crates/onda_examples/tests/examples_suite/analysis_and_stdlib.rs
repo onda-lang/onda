@@ -2343,7 +2343,150 @@ fn stdlib_convolution_block_compile_and_run() {
 }
 
 #[test]
+fn block_convolver_instance_latency_aligns_parallel_graph_and_matches_oversampled_impulses() {
+    // 1x graph dry/wet alignment using `conv.latency` directly in a delayed graph edge!
+    let graph_source = r#"
+import std/convolution
 
+ins<f32> 1
+outs<f32> 2
+
+init:
+  conv = std::convolution<256, 4>::BlockConvolver<f32>()
+  ir: f32[1] = [1.0]
+  conv.set_offset(0)
+  conv.set_impulse(ir)
+
+latency conv.latency
+
+graph:
+  in1 >> conv.in1
+  conv.out1 >> out1
+  in1 >>[conv.latency] out2
+"#;
+    let typed = analyze(parse_program(graph_source).unwrap()).unwrap();
+    assert_eq!(typed.latency_samples, 128);
+    let frames = 320;
+    let (mut instance, in_channels, out_channels) = compile_instance(graph_source, frames);
+    assert_eq!(in_channels, 1);
+    assert_eq!(out_channels, 2);
+    assert_eq!(instance.latency_samples(), 128);
+    let mut input = vec![0.0_f32; frames];
+    input[10] = 0.5;
+    let mut output = vec![0.0_f32; frames * 2];
+    process_interleaved(&mut instance, &input, &mut output, frames)
+        .expect("process should succeed");
+    let wet: Vec<f32> = output.chunks_exact(2).map(|pair| pair[0]).collect();
+    let dry: Vec<f32> = output.chunks_exact(2).map(|pair| pair[1]).collect();
+    let peak = |samples: &[f32]| {
+        let (index, value) = samples
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+            .unwrap();
+        assert!(value.abs() > 0.1);
+        index
+    };
+    assert_eq!(peak(&wet), 10 + 128);
+    assert_eq!(peak(&dry), 10 + 128);
+
+    // Oversampled impulse alignment at 1x, 2x, 4x via `latency conv.latency`.
+    for factor in [1, 2, 4] {
+        let source = format!(
+            r#"
+import std/convolution
+outs<f64> 2
+init:
+  conv = std::convolution<256, 4>::BlockConvolver<f32>()
+  ir: f32[1] = [1.0]
+  conv.set_offset(0)
+  conv.set_impulse(ir)
+  n = 0
+latency conv.latency
+sample {factor}:
+  x: f32 = 0.0
+  if n == 128:
+    x = 0.5
+  out1 = f64(x)
+  out2 = f64(conv(x))
+  n += 1
+"#
+        );
+        let typed = analyze(parse_program(&source).unwrap()).unwrap();
+        let outputs = render_f64(&source, 48_000.0, 320);
+        let peak_f64 = |channel: &[f64]| {
+            let (index, value) = channel
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .unwrap();
+            assert!(value.abs() > 0.01);
+            index
+        };
+        let observed = (peak_f64(&outputs[1]) - peak_f64(&outputs[0])) as u32;
+        assert_eq!(observed, (128 / factor) as u32);
+        assert_eq!(typed.latency_samples, observed);
+    }
+
+    // Rate-inheriting proc reads child `.latency` consistently across `init`, `block`, `event`,
+    // `event`/`delegate` defaults, and `sample` when instantiated inside a 4x oversampled caller.
+    let inherited_source = r#"
+proc Delay:
+  latency 128 / i32(SR / HOST_SR)
+  sample:
+    out1 = in1
+
+proc Wrapper:
+  outs<f64> 5
+  init:
+    d = Delay()
+    init_lat = d.latency
+    block_lat = 0
+    event_lat = 0
+    default_lat = 0
+  delegate reported(samples: i32 = d.latency)
+  event refresh(default_offset: i32 = d.latency):
+    event_lat = d.latency
+    default_lat = default_offset
+    reported()
+  block:
+    block_lat = d.latency
+    sample:
+      out1 = f64(init_lat) + f64(d(in1)) * 0.0
+      out2 = f64(block_lat)
+      out3 = f64(event_lat)
+      out4 = f64(d.latency)
+      out5 = f64(default_lat)
+
+proc Main:
+  outs<f64> 6
+  init:
+    w = Wrapper()
+    delegate_lat = 0
+  when w.reported(samples):
+    delegate_lat = samples
+  block:
+    w.refresh()
+    sample 4:
+      a, b, c, d, e = w(0.0)
+      out1 = a
+      out2 = b
+      out3 = c
+      out4 = d
+      out5 = e
+      out6 = f64(delegate_lat)
+"#;
+    let outputs = render_f64(inherited_source, 48_000.0, 128);
+    for (channel, values) in outputs.iter().enumerate() {
+        let steady = *values.last().unwrap();
+        assert!(
+            (steady - 32.0).abs() < 1e-2,
+            "channel {channel} expected 32.0 at 4x inherited clock, got {steady}"
+        );
+    }
+}
+
+#[test]
 fn stdlib_convolution_block_spreads_multi_partition_work_without_changing_output() {
     let frames = 40;
 

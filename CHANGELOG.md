@@ -5,6 +5,26 @@ All notable changes to Onda are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Onda follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
+## [0.9.4]
+
+### Added
+
+- Static `latency <expr>` declarations on top-level programs and processors, expressing
+  processing delay in host samples (`0..=4294967295`) using compile-time integer expressions
+  with constants, `config const`, namespace arguments, `const def` calls, generic type
+  parameters, `HOST_SR`, `SR`, and `BLOCK_SIZE`.
+- Read-only `<instance>.latency` composition on init-bound processor instances, processor
+  arrays (`bank.latency`, `bank[i].latency`), and nested scalar chains (`outer.inner.latency`),
+  resolving at each instance's effective sample clock—including oversampling inherited from
+  callers—for parent `latency` declarations, delayed `graph` edges (`in1 >>[conv.latency] out2`),
+  array dimensions, event/delegate/function signatures, and executable expressions.
+- `std::convolution::BlockConvolver` declares `latency HopSize / i32(SR / HOST_SR)`.
+- Host and tooling latency metadata: `onda_program_latency_samples(program)` in the C API,
+  `JitProgram::latency_samples()` and `Instance::latency_samples()` in Rust,
+  `interface.latency_samples` in MIR, `metadata.latency_samples` in native AOT and WebAssembly
+  processor descriptors, `onda compile --meta` reporting, and LSP completion/hover/definition/symbol
+  support.
+
 ## [0.9.3]
 
 ### Added
@@ -1600,6 +1620,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Rename identifiers that now collide with reserved keywords, especially `in`.
 - Update scripts and documentation that refer to the old flat `examples/` paths.
 
+[0.9.4]: https://github.com/onda-lang/onda/compare/0.9.3...0.9.4
 [0.9.3]: https://github.com/onda-lang/onda/compare/0.9.2...0.9.3
 [0.9.2]: https://github.com/onda-lang/onda/compare/0.9.1...0.9.2
 [0.9.1]: https://github.com/onda-lang/onda/compare/0.9.0...0.9.1

@@ -201,6 +201,7 @@ fn range(range: Option<&DeclRange>, visit: &mut Visitor<'_>) {
 fn processor(proc: &ProcessorDef, visit: &mut Visitor<'_>) {
     in_type_scope(&proc.type_params, visit, |visit| {
         for expr in [
+            &proc.latency,
             &proc.ins_deferred_count,
             &proc.outs_deferred_count,
             &proc.params_deferred_count,

@@ -594,6 +594,7 @@ struct ProcInfo {
     events: Vec<EventInfo>,
     delegates: Vec<EventInfo>,
     buffers: Vec<ProcBufferInfo>,
+    has_child_proc_latency: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -710,6 +711,7 @@ impl CompletionIndex {
             index.collect_block(block, "");
         }
         index.rebuild_namespace_member_maps();
+        index.mark_shadowed_proc_latencies(program);
         index
     }
 
@@ -732,6 +734,7 @@ impl CompletionIndex {
                 index.collect_block(block, "");
             }
             index.rebuild_namespace_member_maps();
+            index.mark_shadowed_proc_latencies(program);
             index.collect_scopes(program);
             index.rebuild_scope_lookup();
         } else {
@@ -830,6 +833,52 @@ impl CompletionIndex {
         }
         for namespace in namespace_paths {
             self.insert_namespace_path(&namespace);
+        }
+    }
+
+    fn mark_shadowed_proc_latencies(&mut self, program: &Program) {
+        for block in &program.blocks {
+            match block {
+                Block::Proc(proc_def) => self.mark_shadowed_proc_latency("", proc_def),
+                Block::Namespace(ns) => self.mark_shadowed_namespace_proc_latencies("", ns),
+                _ => {}
+            }
+        }
+    }
+
+    fn mark_shadowed_namespace_proc_latencies(&mut self, parent: &str, ns: &NamespaceDecl) {
+        let full_name = namespace_join(parent, &ns.name);
+        for item in &ns.items {
+            match item {
+                NamespaceItem::Proc(proc_def) => {
+                    self.mark_shadowed_proc_latency(&full_name, proc_def);
+                }
+                NamespaceItem::Namespace(child) => {
+                    self.mark_shadowed_namespace_proc_latencies(&full_name, child);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn mark_shadowed_proc_latency(&mut self, namespace: &str, proc_def: &ProcessorDef) {
+        let mut instances = HashMap::new();
+        self.collect_visible_stmt_instances(
+            &proc_def.init.body,
+            namespace,
+            true,
+            false,
+            &mut instances,
+        );
+        let has_child_proc_latency = matches!(
+            instances.get("latency"),
+            Some(InstanceInfo::UserType { type_name, .. }) if self.procs.contains_key(type_name)
+        );
+        if has_child_proc_latency {
+            let full_name = namespace_join(namespace, &proc_def.name);
+            if let Some(info) = self.procs.get_mut(&full_name) {
+                info.has_child_proc_latency = true;
+            }
         }
     }
 
@@ -1065,8 +1114,21 @@ impl CompletionIndex {
                 }
                 Block::Init(init) => {
                     extend_span(&mut span, init.loc.clone());
-                    self.collect_stmt_items(&init.body, "state", true, &mut state_items);
-                    self.collect_stmt_scope_instances(&init.body, "", true, &mut instances);
+                    let filter_by_position = self.position_in_span(init.loc.clone());
+                    self.collect_visible_stmt_items(
+                        &init.body,
+                        "state",
+                        true,
+                        filter_by_position,
+                        &mut state_items,
+                    );
+                    self.collect_visible_stmt_instances(
+                        &init.body,
+                        "",
+                        true,
+                        filter_by_position,
+                        &mut instances,
+                    );
                     stmt_regions.push((init.loc.clone(), init.body.as_slice(), true));
                 }
                 Block::Block(exec) => {
@@ -1086,6 +1148,9 @@ impl CompletionIndex {
                 Block::Sample(sample) => {
                     extend_span(&mut span, sample.loc.clone());
                     stmt_regions.push((sample.loc.clone(), sample.body.as_slice(), false));
+                }
+                Block::Latency(expr) => {
+                    extend_span(&mut span, expr.loc().span());
                 }
                 Block::Graph(graph) => {
                     extend_span(&mut span, graph.loc.clone());
@@ -1215,13 +1280,22 @@ impl CompletionIndex {
             items.push(task_item(task));
             instances.insert(task.name.clone(), InstanceInfo::Task);
         }
-        self.collect_stmt_items(&proc_def.init.body, "state", true, &mut items);
+        let init_span = span_for_init_scope(&proc_def.init);
+        let filter_init_by_position = self.position_in_span(init_span.clone());
+        self.collect_visible_stmt_items(
+            &proc_def.init.body,
+            "state",
+            true,
+            filter_init_by_position,
+            &mut items,
+        );
         self.collect_stmt_items(&proc_def.block_pre, "state", true, &mut items);
         let scope_namespace = self.child_scope_namespace(parent, namespace);
-        self.collect_stmt_scope_instances(
+        self.collect_visible_stmt_instances(
             &proc_def.init.body,
             &scope_namespace,
             true,
+            filter_init_by_position,
             &mut instances,
         );
         self.collect_stmt_scope_instances(
@@ -1239,7 +1313,7 @@ impl CompletionIndex {
         )?;
         self.collect_stmt_scope_without_top_level_assignments(
             Some(owner_idx),
-            span_for_init_scope(&proc_def.init),
+            init_span,
             &proc_def.init.body,
         );
         if let Some(span) = span_for_stmt_body(&proc_def.block_pre) {
@@ -1692,19 +1766,9 @@ impl CompletionIndex {
                 } => {
                     if self.span_end_is_visible(loc.clone()) {
                         let mut then_items = Vec::new();
-                        self.collect_visible_stmt_items(
-                            then_branch,
-                            detail,
-                            false,
-                            &mut then_items,
-                        );
+                        self.collect_stmt_items(then_branch, detail, false, &mut then_items);
                         let mut else_items = Vec::new();
-                        self.collect_visible_stmt_items(
-                            else_branch,
-                            detail,
-                            false,
-                            &mut else_items,
-                        );
+                        self.collect_stmt_items(else_branch, detail, false, &mut else_items);
                         let else_labels = else_items
                             .iter()
                             .map(|item| item.label.clone())
@@ -1784,7 +1848,7 @@ impl CompletionIndex {
         top_level_assigns_only: bool,
         out: &mut HashMap<String, InstanceInfo>,
     ) {
-        self.collect_visible_stmt_instances(stmts, namespace, top_level_assigns_only, out);
+        self.collect_visible_stmt_instances(stmts, namespace, top_level_assigns_only, true, out);
     }
 
     fn collect_visible_stmt_instances(
@@ -1792,6 +1856,7 @@ impl CompletionIndex {
         stmts: &[Stmt],
         namespace: &str,
         top_level_assigns_only: bool,
+        filter_by_position: bool,
         out: &mut HashMap<String, InstanceInfo>,
     ) {
         for stmt in stmts {
@@ -1802,7 +1867,7 @@ impl CompletionIndex {
                     expr,
                     ..
                 } => {
-                    if self.span_start_is_visible(target_loc.clone()) {
+                    if !filter_by_position || self.span_start_is_visible(target_loc.clone()) {
                         if let Some(name) = assign_target_name(target) {
                             let contextual_instance = match expr {
                                 Expr::Var { name, .. } => out.get(name).cloned(),
@@ -1855,6 +1920,7 @@ impl CompletionIndex {
                             then_branch,
                             namespace,
                             false,
+                            filter_by_position,
                             &mut then_instances,
                         );
                         let mut else_instances = out.clone();
@@ -1862,6 +1928,7 @@ impl CompletionIndex {
                             else_branch,
                             namespace,
                             false,
+                            filter_by_position,
                             &mut else_instances,
                         );
                         let base_names = out.keys().cloned().collect::<BTreeSet<_>>();
@@ -2284,6 +2351,26 @@ impl CompletionIndex {
                         .sort_text(completion_sort_text(
                             CompletionSortGroup::ScopeVariable,
                             "params",
+                        )),
+                );
+            }
+            if !proc_info.has_child_proc_latency
+                && !proc_info.ins.iter().any(|name| name == "latency")
+                && !proc_info.outs.iter().any(|name| name == "latency")
+                && !proc_info.params.iter().any(|param| param.name == "latency")
+                && !proc_info.buffers.iter().any(|buffer| buffer.name == "latency")
+                && !proc_info.events.iter().any(|event| event.name == "latency")
+                && !proc_info
+                    .delegates
+                    .iter()
+                    .any(|delegate| delegate.name == "latency")
+            {
+                out.push(
+                    CompletionItem::new("latency", COMPLETION_ITEM_KIND_PROPERTY)
+                        .detail("declared latency in host samples")
+                        .sort_text(completion_sort_text(
+                            CompletionSortGroup::ScopeVariable,
+                            "latency",
                         )),
                 );
             }
@@ -2733,7 +2820,7 @@ impl CompletionIndex {
         top_level_assigns_only: bool,
         out: &mut Vec<CompletionItem>,
     ) {
-        self.collect_visible_stmt_items(stmts, detail, top_level_assigns_only, out);
+        self.collect_visible_stmt_items(stmts, detail, top_level_assigns_only, true, out);
     }
 
     fn collect_visible_stmt_items(
@@ -2741,6 +2828,7 @@ impl CompletionIndex {
         stmts: &[Stmt],
         detail: &str,
         top_level_assigns_only: bool,
+        filter_by_position: bool,
         out: &mut Vec<CompletionItem>,
     ) {
         for stmt in stmts {
@@ -2748,7 +2836,7 @@ impl CompletionIndex {
                 Stmt::Assign {
                     target, target_loc, ..
                 } => {
-                    if self.span_start_is_visible(target_loc.clone()) {
+                    if !filter_by_position || self.span_start_is_visible(target_loc.clone()) {
                         for name in assign_target_names(target) {
                             push_completion_item_once(out, variable_item(name, detail));
                         }
@@ -2766,6 +2854,7 @@ impl CompletionIndex {
                             then_branch,
                             detail,
                             false,
+                            filter_by_position,
                             &mut then_items,
                         );
                         let mut else_items = out.clone();
@@ -2773,6 +2862,7 @@ impl CompletionIndex {
                             else_branch,
                             detail,
                             false,
+                            filter_by_position,
                             &mut else_items,
                         );
                         let base_labels = out
@@ -2808,6 +2898,12 @@ impl CompletionIndex {
 
     fn span_end_is_visible(&self, span: Span) -> bool {
         span_end_position(&self.source, span) <= self.current_lsp_position()
+    }
+
+    fn position_in_span(&self, span: Span) -> bool {
+        let pos = self.current_lsp_position();
+        span_start_position(&self.source, span.clone()) <= pos
+            && pos <= span_end_position(&self.source, span)
     }
 
     fn current_lsp_position(&self) -> LspPosition {
@@ -4208,6 +4304,7 @@ fn proc_info_from_def(name: &str, proc_def: &ProcessorDef) -> ProcInfo {
                 proc_def.buffers_deferred_count.as_ref(),
             ))
             .collect(),
+        has_child_proc_latency: false,
     }
 }
 

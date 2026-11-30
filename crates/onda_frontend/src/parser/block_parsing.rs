@@ -1027,6 +1027,14 @@ fn parse_graph_edge_targets(pair: Pair<'_, Rule>) -> Result<Vec<GraphEndpoint>, 
     }
 }
 
+pub(super) fn parse_latency(pair: Pair<'_, Rule>) -> Result<Expr, Vec<Diagnostic>> {
+    parse_expr(
+        pair.into_inner()
+            .find(|item| item.as_rule() == Rule::expr)
+            .expect("latency declaration has an expression"),
+    )
+}
+
 pub(super) fn parse_proc_block(
     block_pair: Pair<'_, Rule>,
 ) -> Result<ProcessorDef, Vec<Diagnostic>> {
@@ -1039,6 +1047,7 @@ pub(super) fn parse_proc_block(
     let mut outs = Vec::new();
     let mut outs_deferred_count: Option<Expr> = None;
     let mut outs_deferred_default_ty: Option<DeclType> = None;
+    let mut latency = None;
     let mut seen_output_block = false;
     let mut outs_timing = OutputTiming::Sample;
     let mut outs_timing_loc = Span::ZERO;
@@ -1080,6 +1089,15 @@ pub(super) fn parse_proc_block(
                 ins = pb.decls;
                 ins_deferred_count = pb.deferred_count;
                 ins_deferred_default_ty = pb.deferred_default_ty;
+            }
+            Rule::latency_decl => {
+                if latency.is_some() {
+                    return Err(vec![syntax_at_pair(
+                        &child,
+                        "duplicate processor latency declaration",
+                    )]);
+                }
+                latency = Some(parse_latency(child)?);
             }
             Rule::outs_block | Rule::kouts_block => {
                 if seen_output_block {
@@ -1212,6 +1230,7 @@ pub(super) fn parse_proc_block(
     };
 
     Ok(ProcessorDef {
+        latency,
         loc,
         name,
         type_params,

@@ -264,11 +264,18 @@ fn parse_namespace_call_arg_list(
 }
 
 fn parse_namespace_ref_text(text: &str) -> Result<Vec<NamespaceRefSegment>, Vec<Diagnostic>> {
-    let mut parsed = OndaParser::parse(Rule::namespace_ref, text.trim())
+    let text = text.trim();
+    let mut parsed = OndaParser::parse(Rule::namespace_ref, text)
         .map_err(|err| vec![diag_from_pest_error(err)])?;
     let pair = parsed
         .next()
         .ok_or_else(|| vec![Diagnostic::syntax("missing namespace reference", 1, 1)])?;
+    if pair.as_span().end() != text.len() {
+        return Err(vec![syntax_at_pair(
+            &pair,
+            "unexpected suffix on namespace reference",
+        )]);
+    }
     let out = parse_namespace_ref_pair(pair)?;
     if out.len() < 2 {
         return Err(vec![Diagnostic::syntax(

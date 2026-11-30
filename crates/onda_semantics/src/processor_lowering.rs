@@ -42,6 +42,7 @@ pub(crate) use generic_proc_rewrite::{
 };
 use generic_struct_source_rewrite::*;
 use global_proc_rewrite::*;
+pub(crate) use global_proc_rewrite::top_level_sample_oversample_factor;
 pub(crate) use graph_lowering::*;
 pub(crate) use nested_paths::*;
 use nested_proc_lowering::*;
