@@ -21,7 +21,8 @@ pub(super) struct DefBodyTypingContext<'a> {
     pub(super) inferred_def_params: &'a HashMap<String, Vec<TypedFnParam>>,
     pub(super) lowering_shapes: &'a HashMap<String, ProcLoweringShape>,
     pub(super) proc_api: &'a std::rc::Rc<HashMap<String, ProcApi>>,
-    pub(super) processor_views: &'a std::rc::Rc<RefCell<crate::processor_views::ProcessorViewCatalog>>,
+    pub(super) processor_views:
+        &'a std::rc::Rc<RefCell<crate::processor_views::ProcessorViewCatalog>>,
     pub(super) no_proc_event_names: &'a HashSet<String>,
     pub(super) options: AnalysisOptions,
     pub(super) errors: &'a mut Vec<Diagnostic>,
@@ -580,5 +581,4 @@ pub(super) fn analyze_def_bodies(ctx: DefBodyTypingContext<'_>) {
             );
         });
     }
-
 }

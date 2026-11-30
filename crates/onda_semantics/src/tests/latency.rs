@@ -69,14 +69,17 @@ fn latency_defaults_to_zero_and_respects_entry_and_inherited_clocks() {
             format!("latency {expr}\nsample 4 {{ out1 = in1 }}"),
             format!("proc Main {{ latency {expr}\nsample 4 {{ out1 = in1 }} }}"),
         ] {
-            assert_eq!(analyze_source(&source).latency_samples, expected, "{source}");
+            assert_eq!(
+                analyze_source(&source).latency_samples,
+                expected,
+                "{source}"
+            );
         }
     }
 
     // Nested sample block inside `block:` also sets entry clock.
-    let block_sample = analyze_source(
-        "latency 128 / i32(SR / HOST_SR)\nblock { sample 4 { out1 = in1 } }",
-    );
+    let block_sample =
+        analyze_source("latency 128 / i32(SR / HOST_SR)\nblock { sample 4 { out1 = in1 } }");
     assert_eq!(block_sample.latency_samples, 32);
 }
 
@@ -169,9 +172,11 @@ graph:
     assert_eq!(typed.latency_samples, 64);
 
     // Graph inspection (`--dump-graph`) resolves `stage.latency` in delay edges too.
-    let inspected =
-        lower_graphs_for_inspection_with_options(parse_program(graph_source).unwrap(), AnalysisOptions::default())
-            .unwrap();
+    let inspected = lower_graphs_for_inspection_with_options(
+        parse_program(graph_source).unwrap(),
+        AnalysisOptions::default(),
+    )
+    .unwrap();
     assert!(inspected.block(BlockKind::Sample).is_some());
 }
 
@@ -267,13 +272,11 @@ graph:
 "#;
     let typed = analyze_source(const_def_graph);
     assert_eq!(typed.latency_samples, 64);
-    assert!(
-        lower_graphs_for_inspection_with_options(
-            parse_program(const_def_graph).unwrap(),
-            AnalysisOptions::default(),
-        )
-        .is_ok()
-    );
+    assert!(lower_graphs_for_inspection_with_options(
+        parse_program(const_def_graph).unwrap(),
+        AnalysisOptions::default(),
+    )
+    .is_ok());
 
     // 2. `SAMPLE_RATE` alias and SR-dependent `const def` defer properly through rate-inheriting wrappers,
     // while fixed `const`s fold directly without changing type context.
@@ -448,7 +451,10 @@ sample:
         .iter()
         .filter(|diag| diag.message.contains("out of bounds"))
         .count();
-    assert_eq!(oob_count, 1, "expected exactly 1 OOB diagnostic: {errors:?}");
+    assert_eq!(
+        oob_count, 1,
+        "expected exactly 1 OOB diagnostic: {errors:?}"
+    );
 
     // Duplicate top-level `latency` is also rejected by `--dump-graph` inspection.
     let dup_graph = "latency 1\nlatency 2\ngraph { in1 >> out1 }";
@@ -540,7 +546,8 @@ proc Main:
 }
 
 #[test]
-fn latency_validates_deferred_unstepped_reads_cyclic_array_sizes_large_indices_and_child_conflicts() {
+fn latency_validates_deferred_unstepped_reads_cyclic_array_sizes_large_indices_and_child_conflicts()
+{
     // 1. Rate-inheriting wrapper reading an unstepped child's SR-dependent `.latency`
     // must still validate the child's latency at the wrapper's materialized 4x clock.
     for unstepped_source in [
@@ -661,9 +668,9 @@ sample:
 "#;
     let conflict_errors = analyze(parse_program(child_conflict).unwrap()).unwrap_err();
     assert!(
-        conflict_errors
-            .iter()
-            .any(|diag| diag.message.contains("cannot declare both a latency expression")),
+        conflict_errors.iter().any(|diag| diag
+            .message
+            .contains("cannot declare both a latency expression")),
         "{conflict_errors:?}"
     );
 
@@ -889,7 +896,8 @@ block:
     ] {
         let errs = analyze(parse_program(bad).unwrap()).unwrap_err();
         assert!(
-            errs.iter().any(|diag| diag.message.contains("out of bounds")),
+            errs.iter()
+                .any(|diag| diag.message.contains("out of bounds")),
             "expected OOB diagnostic for:\n{bad}\ngot: {errs:?}"
         );
     }
@@ -1002,7 +1010,8 @@ proc Main:
     ] {
         let errs = analyze(parse_program(bad_index).unwrap()).unwrap_err();
         assert!(
-            errs.iter().any(|diag| diag.message.contains("out of bounds")),
+            errs.iter()
+                .any(|diag| diag.message.contains("out of bounds")),
             "expected deferred 4x OOB diagnostic for:\n{bad_index}\ngot: {errs:?}"
         );
     }

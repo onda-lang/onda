@@ -15,7 +15,8 @@ pub(super) struct DefMonoContext<'a> {
     pub(super) typed_structs: &'a mut Vec<TypedStruct>,
     pub(super) fn_signatures: &'a mut HashMap<String, FnSignature>,
     pub(super) def_public_name_by_internal: &'a mut HashMap<String, String>,
-    pub(super) overload_candidates: &'a mut HashMap<String, Vec<crate::def_semantics::OverloadCandidate>>,
+    pub(super) overload_candidates:
+        &'a mut HashMap<String, Vec<crate::def_semantics::OverloadCandidate>>,
     pub(super) method_self_struct_internal: &'a mut HashMap<String, String>,
     pub(super) struct_method_symbols: &'a mut HashSet<String>,
     pub(super) callable_symbols_for_method_sugar: &'a mut HashSet<String>,
@@ -27,7 +28,8 @@ pub(super) struct DefMonoContext<'a> {
     pub(super) top_level_env: &'a mut crate::def_semantics::CallTypeEnv,
     pub(super) generic_struct_template_names: &'a HashSet<String>,
     pub(super) proc_type_names: &'a HashSet<String>,
-    pub(super) processor_views: &'a std::rc::Rc<RefCell<crate::processor_views::ProcessorViewCatalog>>,
+    pub(super) processor_views:
+        &'a std::rc::Rc<RefCell<crate::processor_views::ProcessorViewCatalog>>,
     pub(super) runtime_def_names: &'a mut HashSet<String>,
     pub(super) options: AnalysisOptions,
     pub(super) errors: &'a mut Vec<Diagnostic>,
@@ -301,14 +303,12 @@ pub(super) fn monomorphize_program_defs(ctx: DefMonoContext<'_>) {
                     );
 
                     let mut signature = FnSignature::from_def(&method);
-                    signature.display_name =
-                        def_public_name_by_internal.get(&method.name).cloned();
-                    let requires_mono =
-                        crate::def_semantics::signature_requires_monomorphization(
-                            &signature,
-                            generic_struct_template_names,
-                            proc_type_names,
-                        );
+                    signature.display_name = def_public_name_by_internal.get(&method.name).cloned();
+                    let requires_mono = crate::def_semantics::signature_requires_monomorphization(
+                        &signature,
+                        generic_struct_template_names,
+                        proc_type_names,
+                    );
                     if requires_mono {
                         signature.requires_call_specialization = true;
                         mandatory_mono.insert(method.name.clone());

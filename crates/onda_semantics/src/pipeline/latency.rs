@@ -4,7 +4,9 @@
 use super::*;
 use crate::generic_specialization::direct_proc_instance_from_expr;
 use crate::proc_call_support::{has_cached_proc_field_marker, named_call_var_arg};
-use crate::processor_lowering::{proc_runtime_analysis_options, top_level_sample_oversample_factor};
+use crate::processor_lowering::{
+    proc_runtime_analysis_options, top_level_sample_oversample_factor,
+};
 use crate::processor_views::ProcessorViewCatalog;
 
 #[derive(Clone, Copy)]
@@ -379,12 +381,22 @@ impl ResolvedLatencies {
                 }
                 Block::Tasks(tasks) => {
                     for task in &mut tasks.tasks {
-                        resolver.rewrite_stmts(&mut task.body, &top_instances, top_host_clock, errors);
+                        resolver.rewrite_stmts(
+                            &mut task.body,
+                            &top_instances,
+                            top_host_clock,
+                            errors,
+                        );
                     }
                 }
                 Block::When(when) => {
                     if let Some(index) = &mut when.target.index {
-                        resolver.rewrite_expr_in_owner(index, &top_instances, top_host_clock, errors);
+                        resolver.rewrite_expr_in_owner(
+                            index,
+                            &top_instances,
+                            top_host_clock,
+                            errors,
+                        );
                     }
                     let scoped = without_shadowed(
                         &top_instances,
@@ -836,7 +848,8 @@ impl<'a> LatencyResolver<'a> {
                     if named_call_var_arg(args, PROC_FIELD_SENTINEL_ARG) != Some("latency") {
                         return true;
                     }
-                    let Some(base) = named_call_var_arg(args, PROC_INDEX_BASE_ARG).map(str::to_owned)
+                    let Some(base) =
+                        named_call_var_arg(args, PROC_INDEX_BASE_ARG).map(str::to_owned)
                     else {
                         return true;
                     };
@@ -859,12 +872,7 @@ impl<'a> LatencyResolver<'a> {
                     else {
                         return false;
                     };
-                    self.rewrite_expr_in_owner(
-                        &mut index_arg.expr,
-                        owner_instances,
-                        clock,
-                        errors,
-                    );
+                    self.rewrite_expr_in_owner(&mut index_arg.expr, owner_instances, clock, errors);
                     let index_expr = index_arg.expr.clone();
                     let array_len = self.resolve_array_len(&resolved, owner_instances, clock);
                     if self
@@ -891,8 +899,7 @@ impl<'a> LatencyResolver<'a> {
                                 });
                         }
                     }
-                    *node =
-                        self.replacement_for_resolved(&resolved, loc, clock.defer_sr, errors);
+                    *node = self.replacement_for_resolved(&resolved, loc, clock.defer_sr, errors);
                     return false;
                 }
                 Expr::ArrayCtor { spec, init, .. } => {

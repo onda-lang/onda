@@ -174,8 +174,8 @@ pub(super) fn assemble_typed_program(
     let mut typed_data = state_arrays
         .into_iter()
         .map(|(name, len)| {
-            let elem_ty = declared_symbol_scalar_type(&declared_symbols, &name)
-                .unwrap_or(PrimitiveType::F32);
+            let elem_ty =
+                declared_symbol_scalar_type(&declared_symbols, &name).unwrap_or(PrimitiveType::F32);
             TypedArrayVar { name, len, elem_ty }
         })
         .collect::<Vec<_>>();
@@ -324,9 +324,7 @@ pub(super) fn assemble_typed_program(
             let processor_types = param_kinds
                 .iter()
                 .filter_map(|kind| match kind {
-                    TypedFnParam::Struct { struct_name }
-                        if proc_api.contains_key(struct_name) =>
-                    {
+                    TypedFnParam::Struct { struct_name } if proc_api.contains_key(struct_name) => {
                         Some(struct_name.clone())
                     }
                     TypedFnParam::ProcArray { proc_name, .. } => Some(proc_name.clone()),
@@ -391,10 +389,8 @@ pub(super) fn assemble_typed_program(
     );
     runtime_defaults::share_runtime_defaults(&mut all_typed_defs);
     let defaults = runtime_defaults::RuntimeDefaults::new(&all_typed_defs, &def_struct_defs);
-    let sample_options = crate::processor_lowering::proc_runtime_analysis_options(
-        options,
-        sample_oversample_factor,
-    );
+    let sample_options =
+        crate::processor_lowering::proc_runtime_analysis_options(options, sample_oversample_factor);
     use crate::processor_views::ProcessorBoundary;
     let mut roots = vec![
         (&mut init, options, ProcessorBoundary::Init),
@@ -503,8 +499,7 @@ pub(super) fn assemble_typed_program(
         });
     }
     for (source, alias) in &param_range_state_aliases {
-        let Some(ty @ (PrimitiveType::I32 | PrimitiveType::I64)) =
-            param_types.get(source).copied()
+        let Some(ty @ (PrimitiveType::I32 | PrimitiveType::I64)) = param_types.get(source).copied()
         else {
             continue;
         };
@@ -519,8 +514,7 @@ pub(super) fn assemble_typed_program(
         let Some((min, max)) = exact_integer(range.min).zip(exact_integer(range.max)) else {
             continue;
         };
-        if ty == PrimitiveType::I32
-            && (i32::try_from(min).is_err() || i32::try_from(max).is_err())
+        if ty == PrimitiveType::I32 && (i32::try_from(min).is_err() || i32::try_from(max).is_err())
         {
             continue;
         }

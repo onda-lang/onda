@@ -2376,8 +2376,9 @@ graph:
     let mut output = vec![0.0_f32; frames * 2];
     process_interleaved(&mut instance, &input, &mut output, frames)
         .expect("process should succeed");
-    let wet: Vec<f32> = output.chunks_exact(2).map(|pair| pair[0]).collect();
-    let dry: Vec<f32> = output.chunks_exact(2).map(|pair| pair[1]).collect();
+    let (pairs, _) = output.as_chunks::<2>();
+    let wet: Vec<f32> = pairs.iter().map(|pair| pair[0]).collect();
+    let dry: Vec<f32> = pairs.iter().map(|pair| pair[1]).collect();
     let peak = |samples: &[f32]| {
         let (index, value) = samples
             .iter()

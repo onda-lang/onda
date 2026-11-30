@@ -467,13 +467,7 @@ pub(super) fn specialize_program_generic_structs(
     );
     for strukt in generated_specializations.values_mut() {
         for method in &mut strukt.methods {
-            normalize_function_signature(
-                method,
-                &HashSet::new(),
-                const_artifacts,
-                options,
-                errors,
-            );
+            normalize_function_signature(method, &HashSet::new(), const_artifacts, options, errors);
         }
     }
 

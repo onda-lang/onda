@@ -2358,7 +2358,10 @@ impl CompletionIndex {
                 && !proc_info.ins.iter().any(|name| name == "latency")
                 && !proc_info.outs.iter().any(|name| name == "latency")
                 && !proc_info.params.iter().any(|param| param.name == "latency")
-                && !proc_info.buffers.iter().any(|buffer| buffer.name == "latency")
+                && !proc_info
+                    .buffers
+                    .iter()
+                    .any(|buffer| buffer.name == "latency")
                 && !proc_info.events.iter().any(|event| event.name == "latency")
                 && !proc_info
                     .delegates

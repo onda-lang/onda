@@ -2895,7 +2895,8 @@ sample:
         let typed = typed_program("latency 128 / i32(SR / HOST_SR)\nsample 2 { out1 = in1 }");
         let jit = jit_program_from_optimized_mir(lower_typed_program(&typed).unwrap()).unwrap();
         assert_eq!(jit.latency_samples(), 64);
-        let artifact = lower_to_object_with_options(typed, SourceCodegenOptions::default()).unwrap();
+        let artifact =
+            lower_to_object_with_options(typed, SourceCodegenOptions::default()).unwrap();
         assert_eq!(artifact.metadata.metadata.latency_samples, 64);
     }
 

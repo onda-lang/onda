@@ -512,7 +512,10 @@ pub(super) fn register_generated_method_owners(
     method_owners.extend(generated);
 }
 
-pub(super) fn bind_event_param_call_types(env: &mut crate::def_semantics::CallTypeEnv, event: &EventDef) {
+pub(super) fn bind_event_param_call_types(
+    env: &mut crate::def_semantics::CallTypeEnv,
+    event: &EventDef,
+) {
     for param in &event.params {
         let parameter = event_param_as_fn_param(param);
         env.bind_function_param_type(&param.name, parameter.ty.as_ref(), &[]);
@@ -701,7 +704,10 @@ pub(super) fn materialize_deferred_generic_structs(
     }
 }
 
-pub(super) fn lift_struct_methods(strukt: &StructDef, errors: &mut Vec<Diagnostic>) -> Vec<FunctionDef> {
+pub(super) fn lift_struct_methods(
+    strukt: &StructDef,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<FunctionDef> {
     let mut defs = Vec::with_capacity(strukt.methods.len());
     for method in &strukt.methods {
         if is_unsafe_index_method_name(&method.name) {
@@ -760,7 +766,6 @@ pub(super) fn lift_struct_methods(strukt: &StructDef, errors: &mut Vec<Diagnosti
     defs
 }
 
-
 pub(super) fn normalize_materialized_processor_metadata(
     program: &mut Program,
     artifacts: &mut SemanticConstArtifacts,
@@ -773,4 +778,3 @@ pub(super) fn normalize_materialized_processor_metadata(
         }
     }
 }
-

@@ -533,10 +533,7 @@ impl ConstEnvironment {
 /// Reports whether `expr` can observe the caller's effective sample rate
 /// directly (`SR`/`SAMPLE_RATE`), through a `const def`, or through a
 /// caller-context synthesized constant default.
-pub(super) fn expr_depends_on_sample_rate(
-    expr: &Expr,
-    artifacts: &SemanticConstArtifacts,
-) -> bool {
+pub(super) fn expr_depends_on_sample_rate(expr: &Expr, artifacts: &SemanticConstArtifacts) -> bool {
     if expr.walk().any(|node| {
         matches!(node, Expr::Var { name, .. } if crate::builtins::is_sample_rate_constant_name(name))
     }) {

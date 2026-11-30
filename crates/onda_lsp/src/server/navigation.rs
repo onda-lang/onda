@@ -833,10 +833,7 @@ impl NavigationIndex {
                 .any(|delegate| delegate.name == "latency");
         if !has_latency_member {
             let (detail, span) = match &proc_def.latency {
-                Some(expr) => (
-                    crate::formatting::format_latency(expr),
-                    expr.loc().span(),
-                ),
+                Some(expr) => (crate::formatting::format_latency(expr), expr.loc().span()),
                 None => ("latency 0 (host samples)".to_owned(), proc_def.loc.clone()),
             };
             let latency_idx = self.add_definition(DefinitionInfo {
