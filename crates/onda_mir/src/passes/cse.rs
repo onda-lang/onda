@@ -100,7 +100,7 @@ fn expression_key(value: &Rvalue, stable: &[bool]) -> Option<ExpressionKey> {
         Rvalue::Compare { op, lhs, rhs } => {
             ExpressionKey::Compare(*op, value_key(*lhs, stable)?, value_key(*rhs, stable)?)
         }
-        Rvalue::Cast { value, to } => ExpressionKey::Cast(value_key(*value, stable)?, *to),
+        Rvalue::Cast { value, to, .. } => ExpressionKey::Cast(value_key(*value, stable)?, *to),
         Rvalue::Intrinsic { intrinsic, args } => ExpressionKey::Intrinsic(
             *intrinsic,
             args.iter()

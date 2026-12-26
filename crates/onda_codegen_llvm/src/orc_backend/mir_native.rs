@@ -4,50 +4,57 @@
 //! source-language typing, rewriting, scheduling, and specialization stay
 //! above this boundary.
 
+mod bounded_fptosi;
+mod cascade_wavefront;
+mod delay_decouple;
 mod event_input;
 mod function_emitter;
 mod host_abi;
+mod inline_math;
+mod jit_runtime;
+mod llvm_ir_utils;
 mod loop_cost;
+mod loop_distribute;
 mod loop_metadata;
+mod phasor_opt;
+mod pipeline;
 mod pointwise;
+mod recurrence_reassoc;
+mod settled_loop;
 mod state_alias;
+mod target_tuning;
 
-use crate::RuntimeError;
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
 
-use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
 use llvm_sys::core::*;
 use llvm_sys::error::{LLVMDisposeErrorMessage, LLVMGetErrorMessage};
 use llvm_sys::orc2::lljit::*;
 use llvm_sys::orc2::*;
 use llvm_sys::prelude::*;
 use llvm_sys::target::{
-    LLVMABIAlignmentOfType, LLVMABISizeOfType, LLVMByteOrder, LLVMCreateTargetData,
-    LLVMDisposeTargetData, LLVMPointerSize, LLVMStoreSizeOfType, LLVMTargetDataRef,
+    LLVMABIAlignmentOfType, LLVMABISizeOfType, LLVMCreateTargetData, LLVMDisposeTargetData,
+    LLVMStoreSizeOfType, LLVMTargetDataRef,
 };
-use llvm_sys::target_machine::{
-    LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMDisposeTargetMachine,
-    LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef,
-};
+use llvm_sys::target_machine::{LLVMDisposeTargetMachine, LLVMTargetMachineRef};
 use llvm_sys::{
     LLVMFastMathAll, LLVMFastMathNone, LLVMIntPredicate, LLVMLinkage, LLVMRealPredicate,
 };
 
 use onda_frontend::Diagnostic;
 use onda_mir::{
-    Block, BufferChannels, CallArgument, FunctionKind, Place, Program, Projection, Rvalue,
-    ScalarType, StatementKind, Type, Value,
+    Block, CallArgument, FunctionKind, Place, Program, Projection, Rvalue, ScalarType,
+    StatementKind, Type, Value,
 };
 
-use crate::{
-    runtime_validation::reset_execution_output, BufferDescriptorTables, RuntimeAllocator,
-    RuntimeState, TargetOptLevel, UninitRuntimeBuffer, UninitializedRuntimeState,
-};
+use crate::{BufferDescriptorTables, TargetOptLevel};
 
-use self::host_abi::{abi_const_ptr, abi_mut_ptr, validate_audio_abi, validate_buffer_abi};
+use self::pipeline::{
+    build_native_module, emit_native_ir, emit_targeted_native_ir, emit_targeted_native_object,
+    emit_targeted_native_object_artifact, initialize_codegen_targets, optimize_native_module,
+};
 
 const RUNTIME_FAILURE_CONTEXT_INDEX: u32 = 13;
 const INIT_ALL_CONTEXT_INDEX: u32 = 16;
@@ -317,6 +324,7 @@ struct MessagePayloadLayout {
 #[derive(Debug, Clone)]
 struct NativeLayouts {
     state: RegionLayout,
+    unit_interval_state_offsets: std::collections::HashSet<i64>,
     params: RegionLayout,
     type_alignments: Vec<usize>,
     type_sizes: Vec<usize>,
@@ -504,6 +512,7 @@ unsafe fn compute_native_layouts(
 
         Ok(NativeLayouts {
             state,
+            unit_interval_state_offsets: std::collections::HashSet::new(),
             params,
             type_alignments,
             type_sizes,
@@ -546,10 +555,15 @@ unsafe fn aligned_region_layout(
     types: &LoweredTypes,
     target_data: LLVMTargetDataRef,
 ) -> Result<RegionLayout, MirCodegenError> {
-    let mut offsets = Vec::with_capacity(ids.len());
-    let mut size = 0usize;
-    let mut region_alignment = 1usize;
-    for id in ids {
+    struct SlotInfo {
+        index: usize,
+        bucket: u8,
+        align: usize,
+        size: usize,
+    }
+
+    let mut slots = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
         let ty = types.get(*id);
         let mut align = usize::try_from(LLVMABIAlignmentOfType(target_data, ty))
             .map_err(|_| MirCodegenError::llvm("LLVM ABI alignment does not fit usize"))?;
@@ -560,11 +574,50 @@ unsafe fn aligned_region_layout(
         if LLVMGetTypeKind(ty) == llvm_sys::LLVMTypeKind::LLVMArrayTypeKind && item_size >= 256 {
             align = align.max(64);
         }
-        region_alignment = region_alignment.max(align);
-        size = align_up_checked(size, align)?;
-        offsets.push(size);
+        // Group scalars and small state first so hot scalars pack into the
+        // first cache lines with short base displacements, followed by medium
+        // arrays and finally large delay buffers staggered across 4 KiB
+        // cache-set / store-forwarding bins.
+        let bucket = if item_size <= 256 {
+            0
+        } else if item_size < 4096 {
+            1
+        } else {
+            2
+        };
+        slots.push(SlotInfo {
+            index,
+            bucket,
+            align,
+            size: item_size,
+        });
+    }
+    slots.sort_by_key(|slot| (slot.bucket, slot.index));
+
+    let mut offsets = vec![0usize; ids.len()];
+    let mut size = 0usize;
+    let mut region_alignment = 1usize;
+    let mut used_large_bins: u32 = 0;
+    for slot in slots {
+        region_alignment = region_alignment.max(slot.align);
+        size = align_up_checked(size, slot.align)?;
+        if slot.bucket == 2 && slot.align <= 128 {
+            if used_large_bins == u32::MAX {
+                used_large_bins = 0;
+            }
+            let step = slot.align.max(128);
+            let mut bin = ((size / 128) % 32) as u32;
+            while (used_large_bins & (1u32 << bin)) != 0 {
+                size = size
+                    .checked_add(step)
+                    .ok_or_else(|| MirCodegenError::unsupported("ABI region size overflow"))?;
+                bin = ((size / 128) % 32) as u32;
+            }
+            used_large_bins |= 1u32 << bin;
+        }
+        offsets[slot.index] = size;
         size = size
-            .checked_add(item_size)
+            .checked_add(slot.size)
             .ok_or_else(|| MirCodegenError::unsupported("ABI region size overflow"))?;
     }
     size = align_up_checked(size, region_alignment)?;
@@ -615,19 +668,26 @@ fn full_init_clear_ranges(
     program: &Program,
     layouts: &NativeLayouts,
 ) -> Vec<std::ops::Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut cursor = 0;
+    let mut pinned = Vec::new();
     for (index, slot) in program.state.iter().enumerate() {
         if !slot.pinned {
             continue;
         }
         let start = layouts.state.offsets[index];
-        if cursor < start {
-            ranges.push(cursor..start);
-        }
         let end = start + layouts.type_sizes[slot.ty.index()];
-        debug_assert!(cursor <= start && end <= layouts.state.size);
-        cursor = end;
+        debug_assert!(end <= layouts.state.size);
+        pinned.push(start..end);
+    }
+    pinned.sort_by_key(|range| range.start);
+
+    let mut ranges = Vec::new();
+    let mut cursor = 0;
+    for range in pinned {
+        if cursor < range.start {
+            ranges.push(cursor..range.start);
+        }
+        debug_assert!(cursor <= range.start);
+        cursor = cursor.max(range.end);
     }
     if cursor < layouts.state.size {
         ranges.push(cursor..layouts.state.size);
@@ -697,6 +757,7 @@ struct EmissionOptions {
     fast_math: bool,
     math: crate::FloatMathPolicy,
     vector_math: vector_math::Library,
+    target_tuning: target_tuning::TargetTuning,
     source_locations: bool,
     scalar_short_memory_loops: bool,
 }
@@ -713,6 +774,7 @@ struct ModuleEmitter<'a> {
     fast_math: bool,
     math: crate::FloatMathPolicy,
     vector_math: vector_math::Library,
+    target_tuning: target_tuning::TargetTuning,
     ptr_ty: LLVMTypeRef,
     runtime_context_ty: LLVMTypeRef,
     delegate_batch_ty: LLVMTypeRef,
@@ -732,10 +794,25 @@ struct ModuleEmitter<'a> {
 struct HostAliasScopes {
     alias_scope_kind: u32,
     noalias_kind: u32,
+    tbaa_kind: u32,
     invariant_group_kind: u32,
     invariant_group: LLVMValueRef,
+    tbaa_state_node: LLVMMetadataRef,
+    tbaa_host_io: LLVMValueRef,
+    tbaa_descriptors: LLVMValueRef,
+    state_scope: LLVMMetadataRef,
+    audio_outputs_scope: LLVMMetadataRef,
+    audio_inputs_scope: LLVMMetadataRef,
+    buffer_descriptors_scope: LLVMMetadataRef,
+    external_buffers_scope: LLVMMetadataRef,
     audio_outputs: LLVMValueRef,
+    audio_outputs_noalias: LLVMValueRef,
+    audio_inputs: LLVMValueRef,
+    audio_inputs_noalias: LLVMValueRef,
     buffer_descriptors: LLVMValueRef,
+    buffer_descriptors_noalias: LLVMValueRef,
+    external_buffers: LLVMValueRef,
+    external_buffers_noalias: LLVMValueRef,
 }
 
 impl<'a> ModuleEmitter<'a> {
@@ -785,7 +862,8 @@ impl<'a> ModuleEmitter<'a> {
             .source_locations
             .then(|| source_debug::SourceDebug::new(module, program, &functions));
         let host_alias_scopes = build_host_alias_scopes(context);
-        let state_alias_scopes = state_alias::StateAliasScopes::new(context, program);
+        let state_alias_scopes =
+            state_alias::StateAliasScopes::new(context, program, &host_alias_scopes);
         let range_metadata_kind = LLVMGetMDKindIDInContext(context, c"range".as_ptr(), 5);
         Ok(Self {
             program,
@@ -799,6 +877,7 @@ impl<'a> ModuleEmitter<'a> {
             fast_math: options.fast_math,
             math: options.math,
             vector_math: options.vector_math,
+            target_tuning: options.target_tuning,
             ptr_ty,
             runtime_context_ty,
             delegate_batch_ty,
@@ -1015,9 +1094,27 @@ unsafe fn declare_functions(
                 // The processor ABI keeps state and parameter storage
                 // disjoint from all other memory accessed by the call.
                 add_enum_param_attribute(context, value, 1, "noalias")?;
+                if layouts.state.size > 0 {
+                    add_enum_attribute_at_index(
+                        context,
+                        value,
+                        1,
+                        "dereferenceable",
+                        layouts.state.size as u64,
+                    )?;
+                }
                 for attribute in ["noalias", "readonly"] {
                     add_enum_param_attribute(context, value, 2, attribute)?;
                     add_enum_param_attribute(context, value, 3, attribute)?;
+                }
+                if layouts.params.size > 0 {
+                    add_enum_attribute_at_index(
+                        context,
+                        value,
+                        2,
+                        "dereferenceable",
+                        layouts.params.size as u64,
+                    )?;
                 }
                 add_enum_param_attribute(context, value, 4, "noalias")?;
                 for parameter in [5_u32, 6, 7] {
@@ -1302,36 +1399,73 @@ unsafe fn build_host_alias_scopes(context: LLVMContextRef) -> HostAliasScopes {
         LLVMMDStringInContext2(context, domain_name.as_ptr().cast(), domain_name.len());
     let domain = self_referential_metadata_node(context, &[domain_label]);
 
-    let output_name = "onda.audio_outputs";
-    let output_label =
-        LLVMMDStringInContext2(context, output_name.as_ptr().cast(), output_name.len());
-    let output_scope = self_referential_metadata_node(context, &[domain, output_label]);
+    let make_scope = |name: &str| {
+        let label = LLVMMDStringInContext2(context, name.as_ptr().cast(), name.len());
+        self_referential_metadata_node(context, &[domain, label])
+    };
+    let make_list = |scopes: &[LLVMMetadataRef]| {
+        let mut nodes = scopes.to_vec();
+        LLVMMetadataAsValue(
+            context,
+            LLVMMDNodeInContext2(context, nodes.as_mut_ptr(), nodes.len()),
+        )
+    };
 
-    let descriptor_name = "onda.buffer_descriptors";
-    let descriptor_label = LLVMMDStringInContext2(
-        context,
-        descriptor_name.as_ptr().cast(),
-        descriptor_name.len(),
-    );
-    let descriptor_scope = self_referential_metadata_node(context, &[domain, descriptor_label]);
+    let state_scope = make_scope("onda.state");
+    let audio_outputs_scope = make_scope("onda.audio_outputs");
+    let audio_inputs_scope = make_scope("onda.audio_inputs");
+    let buffer_descriptors_scope = make_scope("onda.buffer_descriptors");
+    let external_buffers_scope = make_scope("onda.external_buffers");
 
-    let mut output_scopes = [output_scope];
-    let output_list =
-        LLVMMDNodeInContext2(context, output_scopes.as_mut_ptr(), output_scopes.len());
-    let mut descriptor_scopes = [descriptor_scope];
-    let descriptor_list = LLVMMDNodeInContext2(
-        context,
-        descriptor_scopes.as_mut_ptr(),
-        descriptor_scopes.len(),
-    );
+    let zero_i64 = LLVMValueAsMetadata(LLVMConstInt(LLVMInt64TypeInContext(context), 0, 0));
+    let tbaa_root_label = LLVMMDStringInContext2(context, c"Onda TBAA".as_ptr(), 9);
+    let mut tbaa_root_ops = [tbaa_root_label];
+    let tbaa_root = LLVMMDNodeInContext2(context, tbaa_root_ops.as_mut_ptr(), 1);
+    let make_tbaa_node = |name: &str, parent: LLVMMetadataRef| {
+        let label = LLVMMDStringInContext2(context, name.as_ptr().cast(), name.len());
+        let mut ops = [label, parent, zero_i64];
+        LLVMMDNodeInContext2(context, ops.as_mut_ptr(), ops.len())
+    };
+    let make_tbaa_tag = |node: LLVMMetadataRef| {
+        let mut ops = [node, node, zero_i64];
+        LLVMMetadataAsValue(
+            context,
+            LLVMMDNodeInContext2(context, ops.as_mut_ptr(), ops.len()),
+        )
+    };
+    let tbaa_state_node = make_tbaa_node("onda.state", tbaa_root);
+    let tbaa_host_io_node = make_tbaa_node("onda.host_io", tbaa_root);
+    let tbaa_descriptors_node = make_tbaa_node("onda.buffer_descriptors", tbaa_root);
+
+    let buffer_descriptors = make_list(&[buffer_descriptors_scope]);
     let invariant_group = LLVMMDNodeInContext2(context, std::ptr::null_mut(), 0);
     HostAliasScopes {
         alias_scope_kind: LLVMGetMDKindIDInContext(context, c"alias.scope".as_ptr(), 11),
         noalias_kind: LLVMGetMDKindIDInContext(context, c"noalias".as_ptr(), 7),
+        tbaa_kind: LLVMGetMDKindIDInContext(context, c"tbaa".as_ptr(), 4),
         invariant_group_kind: LLVMGetMDKindIDInContext(context, c"invariant.group".as_ptr(), 15),
         invariant_group: LLVMMetadataAsValue(context, invariant_group),
-        audio_outputs: LLVMMetadataAsValue(context, output_list),
-        buffer_descriptors: LLVMMetadataAsValue(context, descriptor_list),
+        tbaa_state_node,
+        tbaa_host_io: make_tbaa_tag(tbaa_host_io_node),
+        tbaa_descriptors: make_tbaa_tag(tbaa_descriptors_node),
+        state_scope,
+        audio_outputs_scope,
+        audio_inputs_scope,
+        buffer_descriptors_scope,
+        external_buffers_scope,
+        audio_outputs: make_list(&[audio_outputs_scope]),
+        audio_outputs_noalias: make_list(&[state_scope, buffer_descriptors_scope]),
+        audio_inputs: make_list(&[audio_inputs_scope]),
+        audio_inputs_noalias: make_list(&[state_scope, buffer_descriptors_scope]),
+        buffer_descriptors,
+        buffer_descriptors_noalias: make_list(&[
+            audio_outputs_scope,
+            audio_inputs_scope,
+            state_scope,
+            external_buffers_scope,
+        ]),
+        external_buffers: make_list(&[external_buffers_scope]),
+        external_buffers_noalias: buffer_descriptors,
     }
 }
 
@@ -1429,6 +1563,7 @@ fn collect_local_writes(
                                 Rvalue::Cast {
                                     value,
                                     to: onda_mir::ScalarType::I32,
+                                    ..
                                 } => Some(*value),
                                 _ => None,
                             };
@@ -1487,12 +1622,274 @@ fn record_local_write(writes: &mut [usize], local: onda_mir::LocalId, inside_loo
     };
 }
 
+#[derive(Clone, Copy)]
+struct FullBlockOverride {
+    start_frame: u32,
+    frames: u32,
+    flags: u32,
+}
+
 unsafe fn emit_function_body(
     module: &ModuleEmitter<'_>,
     function_index: usize,
 ) -> Result<(), MirCodegenError> {
     let function = &module.program.functions[function_index];
+    if matches!(function.kind, FunctionKind::Process) && module.program.config.block_size > 0 {
+        return emit_specialized_process_function(module, function_index);
+    }
+    let debug_scope = module
+        .source_debug
+        .as_ref()
+        .map(|debug| debug.scope(function_index));
+    emit_function_body_into(
+        module,
+        function_index,
+        module.functions[function_index],
+        debug_scope,
+        None,
+    )
+}
+
+unsafe fn declare_process_helper(
+    module: &ModuleEmitter<'_>,
+    function_index: usize,
+    name: &str,
+    inline_attr: &str,
+    cold: bool,
+) -> Result<FunctionDecl, MirCodegenError> {
+    let base_decl = module.functions[function_index];
+    let c_name = CString::new(name)
+        .map_err(|_| MirCodegenError::llvm("generated LLVM symbol contains a NUL"))?;
+    let value = LLVMAddFunction(module.module, c_name.as_ptr(), base_decl.ty);
+    if value.is_null() {
+        return Err(MirCodegenError::llvm(format!(
+            "failed to declare helper {name}"
+        )));
+    }
+    LLVMSetLinkage(value, LLVMLinkage::LLVMInternalLinkage);
+    let context = module.context;
+    let function_id = onda_mir::FunctionId::new(function_index as u32);
+    let function_effects = module.effects.function(function_id);
+    for attribute in ["nounwind", "nofree", "nosync", inline_attr] {
+        add_enum_attribute_at_index(
+            context,
+            value,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            attribute,
+            0,
+        )?;
+    }
+    if cold {
+        add_enum_attribute_at_index(
+            context,
+            value,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            "cold",
+            0,
+        )?;
+    }
+    let writes_failure_context = function_effects.may_fail;
+    if function_effects.is_memory_free() && !writes_failure_context {
+        add_enum_attribute_at_index(
+            context,
+            value,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            "memory",
+            0,
+        )?;
+    } else if function_effects.is_read_only() && !writes_failure_context {
+        add_enum_attribute_at_index(
+            context,
+            value,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            "memory",
+            0b01_01_01_01,
+        )?;
+    }
+    if !function_effects.may_not_return {
+        add_enum_attribute_at_index(
+            context,
+            value,
+            llvm_sys::LLVMAttributeFunctionIndex,
+            "willreturn",
+            0,
+        )?;
+    }
+    add_enum_attribute_at_index(
+        context,
+        value,
+        1,
+        "align",
+        module.layouts.state.alignment as u64,
+    )?;
+    if module.layouts.state.size > 0 {
+        add_enum_attribute_at_index(
+            context,
+            value,
+            1,
+            "dereferenceable",
+            module.layouts.state.size as u64,
+        )?;
+    }
+    if cold {
+        // The `noinline` segmented fallback needs its own parameter `noalias`
+        // attributes; the `alwaysinline` full-block helper inherits them from
+        // `onda_process` directly without generating extra inlined alias scopes.
+        add_enum_param_attribute(context, value, 1, "noalias")?;
+        for attribute in ["noalias", "readonly"] {
+            add_enum_param_attribute(context, value, 2, attribute)?;
+            add_enum_param_attribute(context, value, 3, attribute)?;
+        }
+        add_enum_param_attribute(context, value, 4, "noalias")?;
+    } else {
+        add_enum_param_attribute(context, value, 2, "readonly")?;
+        add_enum_param_attribute(context, value, 3, "readonly")?;
+    }
+    if module.layouts.params.size > 0 {
+        add_enum_attribute_at_index(
+            context,
+            value,
+            2,
+            "dereferenceable",
+            module.layouts.params.size as u64,
+        )?;
+    }
+    for parameter in [5_u32, 6, 7] {
+        add_enum_param_attribute(context, value, parameter, "noundef")?;
+    }
+    Ok(FunctionDecl {
+        value,
+        ty: base_decl.ty,
+    })
+}
+
+unsafe fn emit_specialized_process_function(
+    module: &ModuleEmitter<'_>,
+    function_index: usize,
+) -> Result<(), MirCodegenError> {
+    let function = &module.program.functions[function_index];
     let declaration = module.functions[function_index];
+    let block_size = module.program.config.block_size;
+
+    let full_decl = declare_process_helper(
+        module,
+        function_index,
+        "onda_process.full",
+        "alwaysinline",
+        false,
+    )?;
+    let full_debug_scope = module.source_debug.as_ref().map(|debug| {
+        debug.attach_helper_subprogram(function, full_decl.value, "onda_process.full")
+    });
+    emit_function_body_into(
+        module,
+        function_index,
+        full_decl,
+        full_debug_scope,
+        Some(FullBlockOverride {
+            start_frame: 0,
+            frames: block_size,
+            flags: onda_mir::PROCESSOR_FULL_BLOCK as u32,
+        }),
+    )?;
+
+    let seg_decl = declare_process_helper(
+        module,
+        function_index,
+        "onda_process.segmented",
+        "noinline",
+        true,
+    )?;
+    emit_function_body_into(module, function_index, seg_decl, None, None)?;
+
+    let builder = LLVMCreateBuilderInContext(module.context);
+    if builder.is_null() {
+        return Err(MirCodegenError::llvm("failed to create LLVM builder"));
+    }
+    let result = (|| {
+        if let Some(debug) = &module.source_debug {
+            let location = debug.location(module.context, function_index, function.source);
+            LLVMSetCurrentDebugLocation2(builder, location);
+        }
+        let entry = append_block(module.context, declaration.value, "entry")?;
+        let full_bb = append_block(module.context, declaration.value, "full_block")?;
+        let seg_bb = append_block(module.context, declaration.value, "segmented_block")?;
+        LLVMPositionBuilderAtEnd(builder, entry);
+        let i32_ty = LLVMInt32TypeInContext(module.context);
+        let start_frame = LLVMGetParam(declaration.value, 4);
+        let frames = LLVMGetParam(declaration.value, 5);
+        let flags = LLVMGetParam(declaration.value, 6);
+        let is_start_zero = LLVMBuildICmp(
+            builder,
+            llvm_sys::LLVMIntPredicate::LLVMIntEQ,
+            start_frame,
+            LLVMConstInt(i32_ty, 0, 0),
+            c"is_start_zero".as_ptr(),
+        );
+        let is_full_frames = LLVMBuildICmp(
+            builder,
+            llvm_sys::LLVMIntPredicate::LLVMIntEQ,
+            frames,
+            LLVMConstInt(i32_ty, u64::from(block_size), 0),
+            c"is_full_frames".as_ptr(),
+        );
+        let is_full_flags = LLVMBuildICmp(
+            builder,
+            llvm_sys::LLVMIntPredicate::LLVMIntEQ,
+            flags,
+            LLVMConstInt(i32_ty, u64::from(onda_mir::PROCESSOR_FULL_BLOCK as u32), 0),
+            c"is_full_flags".as_ptr(),
+        );
+        let is_full_a = LLVMBuildAnd(
+            builder,
+            is_start_zero,
+            is_full_frames,
+            c"is_full_a".as_ptr(),
+        );
+        let is_full = LLVMBuildAnd(builder, is_full_a, is_full_flags, c"is_full_block".as_ptr());
+        LLVMBuildCondBr(builder, is_full, full_bb, seg_bb);
+
+        let mut args = [null_mut(); 12];
+        for (i, slot) in args.iter_mut().enumerate() {
+            *slot = LLVMGetParam(declaration.value, i as u32);
+        }
+
+        LLVMPositionBuilderAtEnd(builder, full_bb);
+        let full_call = LLVMBuildCall2(
+            builder,
+            full_decl.ty,
+            full_decl.value,
+            args.as_mut_ptr(),
+            args.len() as u32,
+            c"full_status".as_ptr(),
+        );
+        LLVMBuildRet(builder, full_call);
+
+        LLVMPositionBuilderAtEnd(builder, seg_bb);
+        let seg_call = LLVMBuildCall2(
+            builder,
+            seg_decl.ty,
+            seg_decl.value,
+            args.as_mut_ptr(),
+            args.len() as u32,
+            c"seg_status".as_ptr(),
+        );
+        LLVMSetTailCall(seg_call, 1);
+        LLVMBuildRet(builder, seg_call);
+        Ok(())
+    })();
+    LLVMDisposeBuilder(builder);
+    result
+}
+
+unsafe fn emit_function_body_into(
+    module: &ModuleEmitter<'_>,
+    function_index: usize,
+    declaration: FunctionDecl,
+    debug_scope: Option<LLVMMetadataRef>,
+    full_block: Option<FullBlockOverride>,
+) -> Result<(), MirCodegenError> {
+    let function = &module.program.functions[function_index];
     let builder = LLVMCreateBuilderInContext(module.context);
     if builder.is_null() {
         return Err(MirCodegenError::llvm("failed to create LLVM builder"));
@@ -1505,8 +1902,8 @@ unsafe fn emit_function_body(
         ));
     }
     let result = (|| {
-        if let Some(debug) = &module.source_debug {
-            let location = debug.location(module.context, function_index, function.source);
+        if let (Some(debug), Some(scope)) = (&module.source_debug, debug_scope) {
+            let location = debug.location_in_scope(module.context, scope, function.source);
             LLVMSetCurrentDebugLocation2(builder, location);
             LLVMSetCurrentDebugLocation2(prologue_builder, location);
         }
@@ -1554,6 +1951,7 @@ unsafe fn emit_function_body(
                 builder,
                 prepared_input,
                 event_output,
+                full_block,
             )?,
         };
         // Direct buffer metadata is materialized in the entry block so it is
@@ -1565,6 +1963,7 @@ unsafe fn emit_function_body(
             module,
             function,
             function_index,
+            debug_scope,
             loops: onda_mir::LoopAnalysis::new(
                 module.program,
                 module.effects,
@@ -1587,6 +1986,7 @@ unsafe fn emit_function_body(
             loop_stack: Vec::new(),
             fused_clamped_indices: fused_clamped_index_sources(module.program, function),
             parallel_loop: None,
+            in_settled_fallback: false,
             direct_buffer_fields: vec![[None; 6]; module.program.interface.buffers.len()],
             fallback_buffer_read,
             fallback_buffer_write,
@@ -1649,6 +2049,7 @@ struct FunctionEmitter<'a, 'm> {
     module: &'m ModuleEmitter<'a>,
     function: &'a onda_mir::Function,
     function_index: usize,
+    debug_scope: Option<LLVMMetadataRef>,
     loops: onda_mir::LoopAnalysis<'a>,
     ranges: &'m onda_mir::FunctionRangeAnalysis,
     declaration: FunctionDecl,
@@ -1666,6 +2067,7 @@ struct FunctionEmitter<'a, 'm> {
     loop_stack: Vec<(LLVMBasicBlockRef, LLVMBasicBlockRef)>,
     fused_clamped_indices: Vec<Option<FusedClampedIndex>>,
     parallel_loop: Option<loop_metadata::ParallelLoop>,
+    in_settled_fallback: bool,
     direct_buffer_fields: Vec<[Option<LLVMValueRef>; 6]>,
     fallback_buffer_read: LLVMValueRef,
     fallback_buffer_write: LLVMValueRef,
@@ -1733,6 +2135,7 @@ unsafe fn build_entry_runtime_context(
     builder: LLVMBuilderRef,
     prepared_input: Option<LLVMValueRef>,
     event_output: Option<(LLVMValueRef, LLVMValueRef, LLVMValueRef)>,
+    full_block: Option<FullBlockOverride>,
 ) -> Result<(LLVMValueRef, LLVMValueRef, LLVMValueRef), MirCodegenError> {
     let context = LLVMBuildAlloca(
         builder,
@@ -1797,9 +2200,16 @@ unsafe fn build_entry_runtime_context(
             fields[5] = LLVMGetParam(function, 1);
             fields[0] = LLVMGetParam(function, 2);
             fields[1] = LLVMGetParam(function, 3);
-            fields[2] = LLVMGetParam(function, 4);
-            fields[3] = LLVMGetParam(function, 5);
-            fields[4] = LLVMGetParam(function, 6);
+            if let Some(full) = full_block {
+                let i32_ty = LLVMInt32TypeInContext(module.context);
+                fields[2] = LLVMConstInt(i32_ty, u64::from(full.start_frame), 0);
+                fields[3] = LLVMConstInt(i32_ty, u64::from(full.frames), 0);
+                fields[4] = LLVMConstInt(i32_ty, u64::from(full.flags), 0);
+            } else {
+                fields[2] = LLVMGetParam(function, 4);
+                fields[3] = LLVMGetParam(function, 5);
+                fields[4] = LLVMGetParam(function, 6);
+            }
             let buffers =
                 entry_buffer_descriptor_table(module, builder, LLVMGetParam(function, 7))?;
             fields[7] = buffers;
@@ -2749,711 +3159,6 @@ pub fn lower_optimized_mir_to_object_artifact(
     emit_targeted_native_object_artifact(program, options).map_err(|error| vec![error])
 }
 
-impl MirJitProgram {
-    pub fn mir(&self) -> &Program {
-        &self.mir
-    }
-
-    pub fn required_in_channels(&self) -> usize {
-        self.layouts.input_count
-    }
-
-    pub fn required_out_channels(&self) -> usize {
-        self.layouts.output_count
-    }
-
-    pub fn buffer_count(&self) -> usize {
-        self.mir.interface.buffers.len()
-    }
-
-    pub fn state_size_bytes(&self) -> usize {
-        self.layouts.state.size
-    }
-
-    pub fn state_alignment_bytes(&self) -> usize {
-        self.layouts.state.alignment
-    }
-
-    pub fn state_byte_offsets(&self) -> &[usize] {
-        &self.layouts.state.offsets
-    }
-
-    pub fn param_byte_size(&self) -> usize {
-        self.layouts.params.size
-    }
-
-    pub fn param_byte_offsets(&self) -> &[usize] {
-        &self.layouts.params.offsets
-    }
-
-    pub fn input_channel_bases(&self) -> &[usize] {
-        &self.layouts.input_bases
-    }
-
-    pub fn output_channel_bases(&self) -> &[usize] {
-        &self.layouts.output_bases
-    }
-
-    pub fn control_output_storage_byte_offsets(&self) -> &[usize] {
-        &self.layouts.control_offsets
-    }
-
-    pub fn control_output_storage_byte_offset(&self, index: usize) -> Option<usize> {
-        self.layouts.control_offsets.get(index).copied()
-    }
-
-    pub fn event_payload_byte_size(&self, index: usize) -> Option<usize> {
-        self.layouts
-            .event_payloads
-            .get(index)
-            .and_then(|layout| layout.fixed_size)
-    }
-
-    pub fn event_payload_shape(&self, index: usize) -> Option<MirEventPayloadShape> {
-        self.layouts.event_payloads.get(index).map(|layout| {
-            layout
-                .fixed_size
-                .map_or(MirEventPayloadShape::Dynamic, |byte_size| {
-                    MirEventPayloadShape::Fixed { byte_size }
-                })
-        })
-    }
-
-    pub fn default_param_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(self.layouts.params.size);
-        for parameter in &self.mir.interface.params {
-            append_constant_bytes(&self.mir, &parameter.default, parameter.ty, &mut bytes);
-        }
-        debug_assert_eq!(bytes.len(), self.layouts.params.size);
-        bytes
-    }
-
-    pub fn initialize_state(&self, params: &[u8]) -> Result<RuntimeState, Diagnostic> {
-        self.initialize_state_with_status(params)?.into_result()
-    }
-
-    /// Initializes owned state while preserving a generated initialization failure status.
-    pub fn initialize_state_with_status(
-        &self,
-        params: &[u8],
-    ) -> Result<crate::StateInitialization, Diagnostic> {
-        self.initialize_state_with_allocator_and_status(params, None)
-    }
-
-    pub fn initialize_state_with_allocator(
-        &self,
-        params: &[u8],
-        allocator: Option<RuntimeAllocator>,
-    ) -> Result<RuntimeState, Diagnostic> {
-        self.initialize_state_with_allocator_and_status(params, allocator)?
-            .into_result()
-    }
-
-    /// Allocator-backed initialization that preserves a generated failure status.
-    pub fn initialize_state_with_allocator_and_status(
-        &self,
-        params: &[u8],
-        allocator: Option<RuntimeAllocator>,
-    ) -> Result<crate::StateInitialization, Diagnostic> {
-        let mut state = self.allocate_state_with_allocator(allocator)?;
-        let buffers = self.neutral_buffer_descriptors()?;
-        // SAFETY: the owned tables describe only unbound buffers; there are no
-        // host buffer or output pointers to dereference.
-        unsafe { self.initialize_allocated_state(params, &mut state, buffers.as_borrowed(), None) }
-            .map_err(Diagnostic::from)
-    }
-
-    fn neutral_buffer_descriptors(&self) -> Result<OwnedBufferDescriptorTables, Diagnostic> {
-        let count = self.mir.interface.buffers.len();
-        let channels = self
-            .mir
-            .interface
-            .buffers
-            .iter()
-            .map(|buffer| match buffer.channels {
-                BufferChannels::Mono | BufferChannels::Dynamic => Ok(1),
-                BufferChannels::Static(channels) => i32::try_from(channels).map_err(|_| {
-                    Diagnostic::runtime("buffer channel count does not fit i32", 0, 0)
-                }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(OwnedBufferDescriptorTables {
-            pointers: vec![std::ptr::null_mut(); count],
-            frames: vec![1; count],
-            channels,
-            sample_rates: vec![self.mir.config.sample_rate; count],
-        })
-    }
-
-    fn event_workspace_minimum(&self) -> usize {
-        self.layouts
-            .event_payloads
-            .iter()
-            .map(|layout| {
-                let minimum = layout.plan.minimum_sizes().1;
-                if layout.plan.dynamic_parameters() == 0 {
-                    minimum
-                } else {
-                    layout
-                        .plan
-                        .workspace_capacity_for_wire_capacity(layout.plan.wire_capacity(
-                            onda_processor_abi::payload::DEFAULT_DYNAMIC_WIRE_CAPACITY_BYTES,
-                        ))
-                        .expect("validated payload schema")
-                }
-            })
-            .max()
-            .unwrap_or(0)
-    }
-
-    pub fn allocate_state_with_allocator(
-        &self,
-        allocator: Option<RuntimeAllocator>,
-    ) -> Result<UninitializedRuntimeState, Diagnostic> {
-        let words = self.layouts.state.size.saturating_add(7) / 8;
-        let mut state_words = UninitRuntimeBuffer::<u64>::try_new_aligned_in(
-            words,
-            self.layouts.state.alignment,
-            allocator,
-        )?;
-        if !self.layouts.state.size.is_multiple_of(8) {
-            // The generated initializer clears exactly the declared state bytes.
-            // Initialize the final word first so its trailing allocation padding
-            // is valid before the buffer is exposed as u64 storage.
-            unsafe { state_words.as_mut_ptr().add(words - 1).write(0) };
-        }
-        Ok(UninitializedRuntimeState {
-            state_words: Some(state_words),
-            state_size_bytes: self.layouts.state.size,
-            event_workspace: crate::RuntimeBuffer::try_from_elem_in(
-                self.event_workspace_minimum().div_ceil(8),
-                0,
-                allocator,
-            )?,
-        })
-    }
-
-    /// Initializes pending state with borrowed host buffers and output storage.
-    ///
-    /// # Safety
-    ///
-    /// Buffer and output pointees must satisfy the lifetime, extent, alignment,
-    /// exclusivity, and aliasing contract of
-    /// [`crate::JitProgram::initialize_allocated_state`].
-    pub unsafe fn initialize_allocated_state(
-        &self,
-        params: &[u8],
-        state: &mut UninitializedRuntimeState,
-        buffers: BufferDescriptorTables<'_>,
-        mut output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> Result<crate::StateInitialization, RuntimeError> {
-        reset_execution_output(output.as_deref_mut());
-        if params.len() != self.layouts.params.size {
-            return Err(RuntimeError::InvalidStorage);
-        }
-        if state.state_size_bytes != self.layouts.state.size {
-            return Err(RuntimeError::InvalidStorage);
-        }
-        validate_buffer_abi(&self.mir, buffers)?;
-        let state_words = state
-            .state_words
-            .as_mut()
-            .ok_or(RuntimeError::InvalidStorage)?;
-        self.validate_state_alignment(state_words.as_mut_ptr().cast())?;
-        let status = unsafe {
-            (self.compiled.init)(
-                abi_const_ptr(params),
-                state_words.as_mut_ptr().cast::<u8>(),
-                crate::InitMode::Full as u32,
-                abi_const_ptr(buffers.pointers),
-                abi_const_ptr(buffers.frames),
-                abi_const_ptr(buffers.channels),
-                abi_const_ptr(buffers.sample_rates),
-                output.map_or(std::ptr::null_mut(), |output| output as *mut _),
-            )
-        };
-        if status != crate::PROCESSOR_EXECUTION_OK {
-            return Ok(crate::StateInitialization::Failed(status));
-        }
-        // SAFETY: full initialization clears all declared state bytes, and the
-        // only possible trailing bytes were initialized above.
-        let state_words = unsafe {
-            state
-                .state_words
-                .take()
-                .expect("validated pending state storage")
-                .assume_init()
-        };
-        Ok(crate::StateInitialization::Initialized(RuntimeState {
-            state_words,
-            event_workspace: std::mem::take(&mut state.event_workspace),
-            state_size_bytes: self.layouts.state.size,
-        }))
-    }
-
-    /// Reruns initialization in existing state storage.
-    ///
-    /// # Safety
-    ///
-    /// Host buffers and output storage must satisfy
-    /// [`Self::initialize_allocated_state`]'s safety requirements.
-    pub unsafe fn initialize_state_in_place_checked(
-        &self,
-        params: &[u8],
-        state: &mut RuntimeState,
-        mode: crate::InitMode,
-        buffers: BufferDescriptorTables<'_>,
-        mut output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> Result<u32, RuntimeError> {
-        reset_execution_output(output.as_deref_mut());
-        if params.len() != self.layouts.params.size {
-            return Err(RuntimeError::InvalidStorage);
-        }
-        if state.state_size_bytes != self.layouts.state.size {
-            return Err(RuntimeError::InvalidStorage);
-        }
-        validate_buffer_abi(&self.mir, buffers)?;
-        self.validate_state_alignment(state.state_words.as_ptr().cast())?;
-        Ok(unsafe {
-            self.initialize_state_in_place_unchecked(params, state, mode, buffers, output)
-        })
-    }
-
-    /// Reruns initialization without validation or diagnostic construction.
-    ///
-    /// # Safety
-    ///
-    /// State and parameter storage must match this program, and host buffers
-    /// and output must satisfy [`Self::initialize_state_in_place_checked`]'s contract.
-    pub unsafe fn initialize_state_in_place_unchecked(
-        &self,
-        params: &[u8],
-        state: &mut RuntimeState,
-        mode: crate::InitMode,
-        buffers: BufferDescriptorTables<'_>,
-        output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> u32 {
-        unsafe {
-            (self.compiled.init)(
-                abi_const_ptr(params),
-                abi_mut_ptr(state.state_words.as_mut_slice()).cast::<u8>(),
-                mode as u32,
-                abi_const_ptr(buffers.pointers),
-                abi_const_ptr(buffers.frames),
-                abi_const_ptr(buffers.channels),
-                abi_const_ptr(buffers.sample_rates),
-                output.map_or(std::ptr::null_mut(), |output| output as *mut _),
-            )
-        }
-    }
-
-    /// Resets supplied output and validates the process ABI shape before entering generated code.
-    ///
-    /// # Safety
-    ///
-    /// Every channel pointer in the input and output tables, and every
-    /// non-null pointer in the external-buffer table, must remain valid for
-    /// the complete region described by the MIR interface and buffer metadata.
-    /// The four external-buffer descriptor tables must remain immutable and
-    /// must not overlap state, parameter, audio, or external-buffer sample
-    /// storage for the duration of the call.
-    /// This method validates channel presence and alignment, but Rust slices
-    /// cannot validate the extents, lifetimes, or aliasing of their pointees.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn process_checked(
-        &self,
-        state: &mut RuntimeState,
-        params: &[u8],
-        start_frame: usize,
-        frames: usize,
-        flags: u32,
-        in_ptrs: &[*const u8],
-        out_ptrs: &[*mut u8],
-        buffer_ptrs: &[*mut u8],
-        buffer_frames: &[i32],
-        buffer_channels: &[i32],
-        buffer_sample_rates: &[f32],
-        mut output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> Result<u32, RuntimeError> {
-        reset_execution_output(output.as_deref_mut());
-        let block_size = self.mir.config.block_size as usize;
-        if start_frame > block_size || frames > block_size.saturating_sub(start_frame) {
-            return Err(RuntimeError::InvalidSegment {
-                start: start_frame,
-                frames,
-                block_size,
-            });
-        }
-        if flags & !(onda_mir::PROCESSOR_FULL_BLOCK as u32) != 0 {
-            return Err(RuntimeError::InvalidFlags { flags });
-        }
-        validate_audio_abi(&self.mir, in_ptrs, out_ptrs)?;
-        self.validate_runtime_regions(state, params)?;
-        validate_buffer_abi(
-            &self.mir,
-            BufferDescriptorTables::new(
-                buffer_ptrs,
-                buffer_frames,
-                buffer_channels,
-                buffer_sample_rates,
-            ),
-        )?;
-        let start_frame = u32::try_from(start_frame).map_err(|_| RuntimeError::InvalidStorage)?;
-        let frames = u32::try_from(frames).map_err(|_| RuntimeError::InvalidStorage)?;
-        let status = unsafe {
-            (self.compiled.process)(
-                abi_mut_ptr(state.state_words.as_mut_slice()).cast::<u8>(),
-                abi_const_ptr(params),
-                abi_const_ptr(in_ptrs),
-                abi_const_ptr(out_ptrs),
-                start_frame,
-                frames,
-                flags,
-                abi_const_ptr(buffer_ptrs),
-                abi_const_ptr(buffer_frames),
-                abi_const_ptr(buffer_channels),
-                abi_const_ptr(buffer_sample_rates),
-                output.map_or(std::ptr::null_mut(), |output| output as *mut _),
-            )
-        };
-        Ok(status)
-    }
-
-    /// Executes the public process entry without validating any host regions.
-    ///
-    /// # Safety
-    ///
-    /// All slices, state/parameter storage, segment values, flags, and buffer
-    /// metadata must satisfy the same invariants enforced by [`Self::process_checked`].
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn process_unchecked(
-        &self,
-        state: &mut RuntimeState,
-        params: &[u8],
-        start_frame: u32,
-        frames: u32,
-        flags: u32,
-        in_ptrs: &[*const u8],
-        out_ptrs: &[*mut u8],
-        buffer_ptrs: &[*mut u8],
-        buffer_frames: &[i32],
-        buffer_channels: &[i32],
-        buffer_sample_rates: &[f32],
-        output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> u32 {
-        unsafe {
-            (self.compiled.process)(
-                abi_mut_ptr(state.state_words.as_mut_slice()).cast::<u8>(),
-                abi_const_ptr(params),
-                abi_const_ptr(in_ptrs),
-                abi_const_ptr(out_ptrs),
-                start_frame,
-                frames,
-                flags,
-                abi_const_ptr(buffer_ptrs),
-                abi_const_ptr(buffer_frames),
-                abi_const_ptr(buffer_channels),
-                abi_const_ptr(buffer_sample_rates),
-                output.map_or(std::ptr::null_mut(), |output| output as *mut _),
-            )
-        }
-    }
-
-    /// Validates hosted memory regions before entering generated code. The
-    /// generated entry performs payload preflight and preparation together.
-    ///
-    /// # Safety
-    ///
-    /// Every non-null external-buffer pointer must remain valid for the region
-    /// described by its frame/channel metadata for the duration of the call.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn trigger_event_by_index_checked(
-        &self,
-        state: &mut RuntimeState,
-        params: &[u8],
-        event_index: usize,
-        payload: &[u8],
-        buffer_ptrs: &[*mut u8],
-        buffer_frames: &[i32],
-        buffer_channels: &[i32],
-        buffer_sample_rates: &[f32],
-        output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> Result<u32, RuntimeError> {
-        let Some(event) = self.compiled.events.get(event_index).copied() else {
-            reset_execution_output(output);
-            return Ok(crate::PROCESSOR_EXECUTION_OK);
-        };
-        let validation = self.validate_runtime_regions(state, params).and_then(|()| {
-            validate_buffer_abi(
-                &self.mir,
-                BufferDescriptorTables::new(
-                    buffer_ptrs,
-                    buffer_frames,
-                    buffer_channels,
-                    buffer_sample_rates,
-                ),
-            )
-        });
-        if let Err(error) = validation {
-            reset_execution_output(output);
-            return Err(error);
-        }
-        let status = unsafe {
-            event(
-                &onda_processor_abi::EventInput {
-                    payload: abi_const_ptr(payload),
-                    payload_bytes: u32::try_from(payload.len()).unwrap_or(u32::MAX),
-                    workspace: abi_mut_ptr(state.event_workspace.as_mut_slice()).cast(),
-                    workspace_capacity_bytes: state.event_workspace_capacity() as u32,
-                },
-                abi_const_ptr(params),
-                abi_mut_ptr(state.state_words.as_mut_slice()).cast::<u8>(),
-                abi_const_ptr(buffer_ptrs),
-                abi_const_ptr(buffer_frames),
-                abi_const_ptr(buffer_channels),
-                abi_const_ptr(buffer_sample_rates),
-                output.map_or(std::ptr::null_mut(), |output| output as *mut _),
-            )
-        };
-        Ok(status)
-    }
-
-    /// Executes an event entry without hosted payload or runtime-region validation.
-    /// The generated entry still performs mandatory payload preflight.
-    ///
-    /// # Safety
-    ///
-    /// Every host region must match the event and buffer ABI. Malformed payload
-    /// bytes are safely rejected by the generated entry.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn trigger_event_by_index_unchecked(
-        &self,
-        state: &mut RuntimeState,
-        params: &[u8],
-        event_index: usize,
-        payload: &[u8],
-        buffer_ptrs: &[*mut u8],
-        buffer_frames: &[i32],
-        buffer_channels: &[i32],
-        buffer_sample_rates: &[f32],
-        output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> u32 {
-        let Some(event) = self.compiled.events.get(event_index).copied() else {
-            reset_execution_output(output);
-            return crate::PROCESSOR_EXECUTION_OK;
-        };
-        unsafe {
-            event(
-                &onda_processor_abi::EventInput {
-                    payload: abi_const_ptr(payload),
-                    payload_bytes: u32::try_from(payload.len()).unwrap_or(u32::MAX),
-                    workspace: abi_mut_ptr(state.event_workspace.as_mut_slice()).cast(),
-                    workspace_capacity_bytes: state.event_workspace_capacity() as u32,
-                },
-                abi_const_ptr(params),
-                abi_mut_ptr(state.state_words.as_mut_slice()).cast::<u8>(),
-                abi_const_ptr(buffer_ptrs),
-                abi_const_ptr(buffer_frames),
-                abi_const_ptr(buffer_channels),
-                abi_const_ptr(buffer_sample_rates),
-                output.map_or(std::ptr::null_mut(), |output| output as *mut _),
-            )
-        }
-    }
-
-    /// Validates hosted regions and native tensor views, then synchronously
-    /// executes the event while borrowing the tensor storage directly.
-    ///
-    /// # Safety
-    ///
-    /// Every nonempty tensor view and external-buffer pointer must describe a
-    /// live readable region for the duration of the call. Tensor storage must
-    /// not be mutated concurrently or overlap memory written by the event.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn trigger_event_views_by_index_checked(
-        &self,
-        state: &mut RuntimeState,
-        params: &[u8],
-        event_index: usize,
-        views: &[onda_processor_abi::EventTensorView],
-        buffer_ptrs: &[*mut u8],
-        buffer_frames: &[i32],
-        buffer_channels: &[i32],
-        buffer_sample_rates: &[f32],
-        mut output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> Result<u32, RuntimeError> {
-        let Some(event) = self.compiled.event_views.get(event_index).copied() else {
-            reset_execution_output(output);
-            return Ok(onda_processor_abi::PROCESSOR_EXECUTION_OK);
-        };
-        let validation = self.validate_runtime_regions(state, params).and_then(|()| {
-            validate_buffer_abi(
-                &self.mir,
-                BufferDescriptorTables::new(
-                    buffer_ptrs,
-                    buffer_frames,
-                    buffer_channels,
-                    buffer_sample_rates,
-                ),
-            )
-        });
-        if let Err(error) = validation {
-            reset_execution_output(output);
-            return Err(error);
-        }
-        let plan = &self.layouts.event_payloads[event_index].plan;
-        if unsafe { plan.validate_tensor_views(views) }.is_err() {
-            reset_execution_output(output.as_deref_mut());
-            return Ok(onda_processor_abi::PROCESSOR_EXECUTION_INPUT_REJECTED);
-        }
-        Ok(unsafe {
-            invoke_event_views(
-                event,
-                state,
-                params,
-                views.as_ptr(),
-                buffer_ptrs,
-                buffer_frames,
-                buffer_channels,
-                buffer_sample_rates,
-                output,
-            )
-        })
-    }
-
-    /// Validates canonical native tensor views for one event. Unknown event
-    /// indices are neutral.
-    ///
-    /// # Safety
-    ///
-    /// Every nonempty view must describe live readable storage that is not
-    /// mutated concurrently for the duration of validation.
-    pub unsafe fn validate_event_tensor_views(
-        &self,
-        event_index: usize,
-        views: &[onda_processor_abi::EventTensorView],
-    ) -> bool {
-        self.layouts
-            .event_payloads
-            .get(event_index)
-            .is_none_or(|layout| unsafe { layout.plan.validate_tensor_views(views).is_ok() })
-    }
-
-    /// Enters generated event code without validating hosted regions, buffer
-    /// descriptors, tensor count, tensor shape, alignment, or logical values.
-    ///
-    /// # Safety
-    ///
-    /// State, parameters, external buffers, and the schema-derived number of
-    /// tensor views must satisfy the complete ABI contract. Every view must
-    /// describe contiguous, naturally aligned native storage containing the
-    /// exact element count and canonical values required by its schema leaf.
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn trigger_event_views_by_index_unchecked(
-        &self,
-        state: &mut RuntimeState,
-        params: &[u8],
-        event_index: usize,
-        views: *const onda_processor_abi::EventTensorView,
-        buffer_ptrs: &[*mut u8],
-        buffer_frames: &[i32],
-        buffer_channels: &[i32],
-        buffer_sample_rates: &[f32],
-        mut output: Option<&mut onda_processor_abi::ExecutionOutput>,
-    ) -> u32 {
-        let Some(event) = self.compiled.event_views.get(event_index).copied() else {
-            reset_execution_output(output.as_deref_mut());
-            return onda_processor_abi::PROCESSOR_EXECUTION_OK;
-        };
-        unsafe {
-            invoke_event_views(
-                event,
-                state,
-                params,
-                views,
-                buffer_ptrs,
-                buffer_frames,
-                buffer_channels,
-                buffer_sample_rates,
-                output,
-            )
-        }
-    }
-
-    fn validate_runtime_regions(
-        &self,
-        state: &RuntimeState,
-        params: &[u8],
-    ) -> Result<(), RuntimeError> {
-        if state.state_size_bytes != self.layouts.state.size
-            || state.state_words.len() < self.layouts.state.size.saturating_add(7) / 8
-        {
-            return Err(RuntimeError::InvalidStorage);
-        }
-        if params.len() != self.layouts.params.size {
-            return Err(RuntimeError::InvalidStorage);
-        }
-        self.validate_state_alignment(state.state_words.as_ptr().cast())?;
-        Ok(())
-    }
-
-    fn validate_state_alignment(&self, pointer: *const u8) -> Result<(), RuntimeError> {
-        if !(pointer as usize).is_multiple_of(self.layouts.state.alignment) {
-            return Err(RuntimeError::InvalidStorage);
-        }
-        Ok(())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn invoke_event_views(
-    event: NativeEventViewsFn,
-    state: &mut RuntimeState,
-    params: &[u8],
-    views: *const onda_processor_abi::EventTensorView,
-    buffer_ptrs: &[*mut u8],
-    buffer_frames: &[i32],
-    buffer_channels: &[i32],
-    buffer_sample_rates: &[f32],
-    output: Option<&mut onda_processor_abi::ExecutionOutput>,
-) -> u32 {
-    unsafe {
-        event(
-            views,
-            abi_const_ptr(params),
-            abi_mut_ptr(state.state_words.as_mut_slice()).cast::<u8>(),
-            abi_const_ptr(buffer_ptrs),
-            abi_const_ptr(buffer_frames),
-            abi_const_ptr(buffer_channels),
-            abi_const_ptr(buffer_sample_rates),
-            output.map_or(std::ptr::null_mut(), |output| output as *mut _),
-        )
-    }
-}
-
-fn append_constant_bytes(
-    program: &Program,
-    value: &onda_mir::ConstantValue,
-    ty: onda_mir::TypeId,
-    out: &mut Vec<u8>,
-) {
-    match (&program.types[ty.index()], value) {
-        (Type::Scalar(_), onda_mir::ConstantValue::Scalar(value)) => match value {
-            onda_mir::ScalarValue::F32(value) => out.extend_from_slice(&value.to_ne_bytes()),
-            onda_mir::ScalarValue::F64(value) => out.extend_from_slice(&value.to_ne_bytes()),
-            onda_mir::ScalarValue::I32(value) => out.extend_from_slice(&value.to_ne_bytes()),
-            onda_mir::ScalarValue::I64(value) => out.extend_from_slice(&value.to_ne_bytes()),
-            onda_mir::ScalarValue::Bool(value) => out.push(u8::from(*value)),
-        },
-        (Type::Array { element, .. }, onda_mir::ConstantValue::Aggregate(values)) => {
-            for value in values {
-                append_constant_bytes(program, value, *element, out);
-            }
-        }
-        _ => unreachable!("validated MIR constant matches its declared type"),
-    }
-}
-
 fn compile_native_jit(
     program: &onda_mir::OptimizedProgram,
     options: MirCompileOptions,
@@ -3510,6 +3215,11 @@ fn compile_native_jit(
                 module.get(),
                 target_machine.get(),
                 super::jit_utils::map_opt_level(options.opt_level),
+                options.fast_math,
+                layouts.state.size > 0,
+                layouts.input_count + layouts.output_count >= 4,
+                program.config.block_size,
+                &layouts.unit_interval_state_offsets,
             )?;
             vector_math::register_scalar_math(lljit)?;
 
@@ -3586,430 +3296,6 @@ fn compile_native_jit(
         }
         result
     }
-}
-
-fn emit_native_ir(
-    program: &onda_mir::OptimizedProgram,
-    options: MirCompileOptions,
-) -> Result<String, MirCodegenError> {
-    initialize_codegen_targets();
-    unsafe {
-        let target_machine = super::jit_utils::create_host_target_machine(options.opt_level)
-            .map_err(codegen_diagnostic)?;
-        let target_machine = OwnedLlvm::new(target_machine, LLVMDisposeTargetMachine);
-        let triple = super::jit_utils::target_machine_triple_string(target_machine.get())
-            .map_err(codegen_diagnostic)?;
-        let data_layout = super::jit_utils::target_machine_data_layout_string(target_machine.get())
-            .map_err(codegen_diagnostic)?;
-        let (module, context, _) = build_native_module(
-            program,
-            options.fast_math,
-            options.math,
-            &triple,
-            &data_layout,
-            target_machine.get(),
-            true,
-        )?;
-        let _context = OwnedLlvm::new(context, LLVMContextDispose);
-        let module = OwnedLlvm::new(module, LLVMDisposeModule);
-        optimize_native_module(
-            module.get(),
-            target_machine.get(),
-            super::jit_utils::map_opt_level(options.opt_level),
-        )?;
-        super::jit_utils::llvm_module_to_string(module.get()).map_err(codegen_diagnostic)
-    }
-}
-
-fn emit_targeted_native_ir(
-    program: &onda_mir::OptimizedProgram,
-    options: &MirTargetOptions,
-) -> Result<String, MirCodegenError> {
-    initialize_codegen_targets();
-    unsafe {
-        let resolved = super::jit_utils::resolve_target_machine_config(&options.target)
-            .map_err(codegen_diagnostic)?;
-        let target_machine = super::jit_utils::create_target_machine_from_config(&resolved)
-            .map_err(codegen_diagnostic)?;
-        let target_machine = OwnedLlvm::new(target_machine, LLVMDisposeTargetMachine);
-        let triple = super::jit_utils::target_machine_triple_string(target_machine.get())
-            .map_err(codegen_diagnostic)?;
-        let data_layout = super::jit_utils::target_machine_data_layout_string(target_machine.get())
-            .map_err(codegen_diagnostic)?;
-        let (module, context, _) = build_native_module(
-            program,
-            options.fast_math,
-            options.math,
-            &triple,
-            &data_layout,
-            target_machine.get(),
-            true,
-        )?;
-        let _context = OwnedLlvm::new(context, LLVMContextDispose);
-        let module = OwnedLlvm::new(module, LLVMDisposeModule);
-        optimize_native_module(module.get(), target_machine.get(), resolved.opt_level)?;
-        super::jit_utils::llvm_module_to_string(module.get()).map_err(codegen_diagnostic)
-    }
-}
-
-fn emit_targeted_native_object(
-    program: &onda_mir::OptimizedProgram,
-    options: &MirTargetOptions,
-) -> Result<Vec<u8>, MirCodegenError> {
-    emit_targeted_native_object_parts(program, options).map(|parts| parts.object_bytes)
-}
-
-struct TargetedNativeObjectParts {
-    object_bytes: Vec<u8>,
-    layouts: NativeLayouts,
-    triple: String,
-    cpu: String,
-    features: String,
-    data_layout: String,
-    pointer_width_bits: u32,
-    byte_order: &'static str,
-}
-
-fn emit_targeted_native_object_parts(
-    program: &onda_mir::OptimizedProgram,
-    options: &MirTargetOptions,
-) -> Result<TargetedNativeObjectParts, MirCodegenError> {
-    initialize_codegen_targets();
-    unsafe {
-        let resolved = super::jit_utils::resolve_target_machine_config(&options.target)
-            .map_err(codegen_diagnostic)?;
-        let target_machine = super::jit_utils::create_target_machine_from_config(&resolved)
-            .map_err(codegen_diagnostic)?;
-        let target_machine = OwnedLlvm::new(target_machine, LLVMDisposeTargetMachine);
-        let triple = super::jit_utils::target_machine_triple_string(target_machine.get())
-            .map_err(codegen_diagnostic)?;
-        let data_layout = super::jit_utils::target_machine_data_layout_string(target_machine.get())
-            .map_err(codegen_diagnostic)?;
-        let (pointer_width_bits, byte_order) = target_data_facts(&data_layout)?;
-        let (module, context, layouts) = build_native_module(
-            program,
-            options.fast_math,
-            options.math,
-            &triple,
-            &data_layout,
-            target_machine.get(),
-            false,
-        )?;
-        let _context = OwnedLlvm::new(context, LLVMContextDispose);
-        let module = OwnedLlvm::new(module, LLVMDisposeModule);
-        optimize_native_module(module.get(), target_machine.get(), resolved.opt_level)?;
-        let object_bytes = emit_object_to_bytes(target_machine.get(), module.get())?;
-        Ok(TargetedNativeObjectParts {
-            object_bytes,
-            layouts,
-            triple,
-            cpu: resolved.cpu.clone(),
-            features: resolved.features.clone(),
-            data_layout,
-            pointer_width_bits,
-            byte_order,
-        })
-    }
-}
-
-fn emit_targeted_native_object_artifact(
-    program: &onda_mir::OptimizedProgram,
-    options: &MirTargetOptions,
-) -> Result<crate::AotObjectArtifact, MirCodegenError> {
-    let parts = emit_targeted_native_object_parts(program, options)?;
-    validate_relocatable_object(&parts.triple, &parts.object_bytes)?;
-    let event_fixed_sizes = parts
-        .layouts
-        .event_payloads
-        .iter()
-        .map(|layout| layout.fixed_size)
-        .collect::<Vec<_>>();
-    let mut metadata = crate::aot_artifact::build_mir_aot_metadata(
-        program,
-        crate::mir_metadata::MirMetadataLayoutView {
-            state_offsets: &parts.layouts.state.offsets,
-            param_offsets: &parts.layouts.params.offsets,
-            control_output_offsets: &parts.layouts.control_offsets,
-            input_bases: &parts.layouts.input_bases,
-            output_bases: &parts.layouts.output_bases,
-            event_fixed_sizes: &event_fixed_sizes,
-        },
-        options.fast_math,
-        &options.target,
-        parts.triple,
-        parts.cpu,
-        parts.features,
-        parts.data_layout,
-        parts.pointer_width_bits,
-        parts.byte_order,
-        parts.layouts.state.size,
-        parts.layouts.state.alignment,
-        parts.layouts.params.size,
-        parts.layouts.params.alignment,
-    )
-    .map_err(|error| MirCodegenError::invalid(format!("MIR AOT metadata failed: {error}")))?;
-    if options.math != crate::FloatMathPolicy::default() {
-        metadata.compile.floating_point = Some(options.math);
-    }
-    Ok(crate::AotObjectArtifact {
-        object_bytes: parts.object_bytes,
-        metadata,
-    })
-}
-
-unsafe fn target_data_facts(data_layout: &str) -> Result<(u32, &'static str), MirCodegenError> {
-    let layout = CString::new(data_layout)
-        .map_err(|_| MirCodegenError::llvm("LLVM target data layout contains a NUL byte"))?;
-    let target_data = LLVMCreateTargetData(layout.as_ptr());
-    if target_data.is_null() {
-        return Err(MirCodegenError::llvm(
-            "LLVMCreateTargetData returned null for the resolved target layout",
-        ));
-    }
-    let pointer_width_bits = LLVMPointerSize(target_data)
-        .checked_mul(8)
-        .ok_or_else(|| MirCodegenError::llvm("LLVM pointer width overflowed u32"));
-    let byte_order = match LLVMByteOrder(target_data) {
-        llvm_sys::target::LLVMByteOrdering::LLVMLittleEndian => "little_endian",
-        llvm_sys::target::LLVMByteOrdering::LLVMBigEndian => "big_endian",
-    };
-    LLVMDisposeTargetData(target_data);
-    Ok((pointer_width_bits?, byte_order))
-}
-
-fn validate_relocatable_object(triple: &str, bytes: &[u8]) -> Result<(), MirCodegenError> {
-    if bytes.is_empty() {
-        return Err(MirCodegenError::llvm(
-            "native MIR object emission returned an empty object",
-        ));
-    }
-    if !triple.starts_with("wasm32-") && !triple.starts_with("wasm64-") {
-        return Ok(());
-    }
-    const WASM_HEADER: &[u8] = b"\0asm\x01\0\0\0";
-    if !bytes.starts_with(WASM_HEADER) {
-        return Err(MirCodegenError::llvm(format!(
-            "LLVM target '{triple}' did not emit a WebAssembly object"
-        )));
-    }
-    if !wasm_has_custom_section(bytes, b"linking")? {
-        return Err(MirCodegenError::llvm(
-            "LLVM WebAssembly output is missing the relocatable linking section",
-        ));
-    }
-    Ok(())
-}
-
-fn wasm_has_custom_section(bytes: &[u8], expected_name: &[u8]) -> Result<bool, MirCodegenError> {
-    let mut cursor = 8;
-    while cursor < bytes.len() {
-        let section_id = bytes[cursor];
-        cursor += 1;
-        let section_size = wasm_u32_leb(bytes, &mut cursor)? as usize;
-        let section_end = cursor.checked_add(section_size).ok_or_else(|| {
-            MirCodegenError::llvm("WebAssembly object section size overflowed usize")
-        })?;
-        if section_end > bytes.len() {
-            return Err(MirCodegenError::llvm(
-                "WebAssembly object contains a truncated section",
-            ));
-        }
-        if section_id == 0 {
-            let mut payload_cursor = cursor;
-            let name_size = wasm_u32_leb(bytes, &mut payload_cursor)? as usize;
-            let name_end = payload_cursor.checked_add(name_size).ok_or_else(|| {
-                MirCodegenError::llvm("WebAssembly custom-section name overflowed usize")
-            })?;
-            if name_end > section_end {
-                return Err(MirCodegenError::llvm(
-                    "WebAssembly object contains a truncated custom-section name",
-                ));
-            }
-            if &bytes[payload_cursor..name_end] == expected_name {
-                return Ok(true);
-            }
-        }
-        cursor = section_end;
-    }
-    Ok(false)
-}
-
-fn wasm_u32_leb(bytes: &[u8], cursor: &mut usize) -> Result<u32, MirCodegenError> {
-    let mut result = 0_u32;
-    for shift in (0..35).step_by(7) {
-        let byte = *bytes.get(*cursor).ok_or_else(|| {
-            MirCodegenError::llvm("WebAssembly object contains a truncated LEB128 value")
-        })?;
-        *cursor += 1;
-        if shift == 28 && byte & 0xf0 != 0 {
-            return Err(MirCodegenError::llvm(
-                "WebAssembly object contains an overflowing u32 LEB128 value",
-            ));
-        }
-        result |= u32::from(byte & 0x7f) << shift;
-        if byte & 0x80 == 0 {
-            return Ok(result);
-        }
-    }
-    Err(MirCodegenError::llvm(
-        "WebAssembly object contains an invalid u32 LEB128 value",
-    ))
-}
-
-fn initialize_codegen_targets() {
-    unsafe extern "C" {
-        fn onda_initialize_codegen_targets();
-    }
-    // Native and cross-target compilation share LLVM's unsynchronized registry.
-    // They must use the same once guard, including the first registration.
-    super::llvm_helpers::CODEGEN_TARGETS_INIT.get_or_init(|| unsafe {
-        onda_initialize_codegen_targets();
-    });
-}
-
-unsafe fn emit_object_to_bytes(
-    target_machine: llvm_sys::target_machine::LLVMTargetMachineRef,
-    module: LLVMModuleRef,
-) -> Result<Vec<u8>, MirCodegenError> {
-    let mut error_message = null_mut();
-    let mut memory_buffer = null_mut();
-    let status = LLVMTargetMachineEmitToMemoryBuffer(
-        target_machine,
-        module,
-        LLVMCodeGenFileType::LLVMObjectFile,
-        &mut error_message,
-        &mut memory_buffer,
-    );
-    if status != 0 {
-        let detail = if error_message.is_null() {
-            "unknown object emission failure".to_owned()
-        } else {
-            let detail = CStr::from_ptr(error_message).to_string_lossy().into_owned();
-            LLVMDisposeMessage(error_message);
-            detail
-        };
-        return Err(MirCodegenError::llvm(format!(
-            "native MIR object emission failed: {detail}"
-        )));
-    }
-    if memory_buffer.is_null() {
-        if !error_message.is_null() {
-            LLVMDisposeMessage(error_message);
-        }
-        return Err(MirCodegenError::llvm(
-            "native MIR object emission returned a null memory buffer",
-        ));
-    }
-    let start = LLVMGetBufferStart(memory_buffer).cast::<u8>();
-    let size = LLVMGetBufferSize(memory_buffer);
-    let bytes = if start.is_null() || size == 0 {
-        Vec::new()
-    } else {
-        std::slice::from_raw_parts(start, size).to_vec()
-    };
-    LLVMDisposeMemoryBuffer(memory_buffer);
-    if !error_message.is_null() {
-        LLVMDisposeMessage(error_message);
-    }
-    Ok(bytes)
-}
-
-unsafe fn optimize_native_module(
-    module: LLVMModuleRef,
-    target_machine: LLVMTargetMachineRef,
-    opt_level: LLVMCodeGenOptLevel,
-) -> Result<(), MirCodegenError> {
-    super::jit_utils::run_default_pass_pipeline(module, target_machine, opt_level)
-        .map_err(codegen_diagnostic)?;
-    vector_math::link_helpers(module, target_machine)?;
-    verify_module(module)
-}
-
-unsafe fn build_native_module(
-    program: &onda_mir::OptimizedProgram,
-    fast_math: bool,
-    math: crate::FloatMathPolicy,
-    target_triple: &str,
-    data_layout: &str,
-    target_machine: LLVMTargetMachineRef,
-    source_locations: bool,
-) -> Result<(LLVMModuleRef, LLVMContextRef, NativeLayouts), MirCodegenError> {
-    // Keep target-profitable scheduling out of portable MIR: Binaryen cannot
-    // yet exploit these loops and would pay for code growth or extra traversals.
-    let (scheduled, _) = onda_mir::schedule_vector_loops(program).map_err(|errors| {
-        MirCodegenError::invalid(
-            errors
-                .into_iter()
-                .map(|error| error.to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    })?;
-    let program = scheduled.as_ref();
-    let context = LLVMContextCreate();
-    if context.is_null() {
-        return Err(MirCodegenError::llvm("failed to create LLVM context"));
-    }
-    let context = OwnedLlvm::new(context, LLVMContextDispose);
-    let module_name = c_name("onda_mir_module")?;
-    let module = LLVMModuleCreateWithNameInContext(module_name.as_ptr(), context.get());
-    if module.is_null() {
-        return Err(MirCodegenError::llvm("failed to create LLVM MIR module"));
-    }
-    let module = OwnedLlvm::new(module, LLVMDisposeModule);
-    let triple = c_name(target_triple)?;
-    let layout = c_name(data_layout)?;
-    LLVMSetTarget(module.get(), triple.as_ptr());
-    LLVMSetDataLayout(module.get(), layout.as_ptr());
-    let types = LoweredTypes::build(context.get(), program)?;
-    let layouts = compute_native_layouts(program, &types, data_layout)?;
-    unsafe extern "C" {
-        fn onda_expensive_short_masked_memory(machine: LLVMTargetMachineRef) -> bool;
-    }
-    let emitter = ModuleEmitter::new(
-        program,
-        context.get(),
-        module.get(),
-        &types,
-        &layouts,
-        EmissionOptions {
-            fast_math,
-            math,
-            vector_math: vector_math::Library::for_target(target_machine, target_triple),
-            source_locations,
-            scalar_short_memory_loops: onda_expensive_short_masked_memory(target_machine),
-        },
-    )?;
-    emitter.emit()?;
-    drop(emitter); // Finalize line tables before verification/optimization.
-    vector_math::preserve_variants(context.get(), module.get());
-    verify_module(module.get())?;
-    Ok((module.release(), context.release(), layouts))
-}
-
-unsafe fn verify_module(module: LLVMModuleRef) -> Result<(), MirCodegenError> {
-    let mut message = null_mut();
-    let failed = LLVMVerifyModule(
-        module,
-        LLVMVerifierFailureAction::LLVMReturnStatusAction,
-        &mut message,
-    );
-    if failed == 0 {
-        if !message.is_null() {
-            LLVMDisposeMessage(message);
-        }
-        return Ok(());
-    }
-    let detail = if message.is_null() {
-        "unknown LLVM verifier failure".to_owned()
-    } else {
-        let detail = CStr::from_ptr(message).to_string_lossy().into_owned();
-        LLVMDisposeMessage(message);
-        detail
-    };
-    Err(MirCodegenError::llvm(format!(
-        "native MIR LLVM verification failed: {detail}"
-    )))
 }
 
 fn codegen_diagnostic(diagnostic: Diagnostic) -> MirCodegenError {

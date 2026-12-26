@@ -301,12 +301,13 @@ explicit check. `OptimizedProgram` additionally proves that the shared MIR clean
 its fixed point. Raw `Program` entry points must validate and optimize before delegating to backend
 codegen.
 
-Unchecked bounds and declared integer-range invariants are producer proofs, not assertions a
-serialized program may make about itself. The safe `validate`, `validate_owned`, `from_json`, and
-`from_messagepack` entry points reject every reachable `BoundsMode::Unchecked` operation and every
-untrusted integer-range invariant. Ordinary source indexing is clamped. The semantic lowerer and
-shared optimizer may use the explicit trusted-producer constructors for accesses proven safe from
-compiler-owned range facts. The trusted contract also requires each integer invariant to contain
+Unchecked bounds, exact float-to-integer cast proofs (`Cast.exact_int`), and declared
+integer-range invariants are producer proofs, not assertions a serialized program may make about
+itself. The safe `validate`, `validate_owned`, `from_json`, and `from_messagepack` entry points
+reject every reachable `BoundsMode::Unchecked` operation, every `Cast` with `exact_int: true`, and
+every untrusted integer-range invariant. Ordinary source indexing is clamped. The semantic lowerer
+and shared optimizer may use the explicit trusted-producer constructors for accesses and casts
+proven safe from compiler-owned range and float-bound facts. The trusted contract also requires each integer invariant to contain
 every observable value, including caller-supplied parameters and externally restored state, because
 backends may consume it as a hard optimization assumption. Source `read_unsafe` and `write_unsafe`
 deliberately establish the same trusted boundary from an explicit programmer contract. That
@@ -363,11 +364,12 @@ unchanged programs; changed programs are revalidated and their effects, ranges a
 are rebuilt. Both transformations are idempotent.
 
 Distribution requires a nonempty fixed forward loop of at least 32 iterations, expensive
-pointwise math, and a reduction term already stored to an owned array at the current index. The
-second traversal reads that array and adds in the original order. It allocates no scratch array and
-does not enable floating-point reassociation. Calls, failures, cross-index writes, unresolved
-aliases, and reduction-dependent rendering retain the original schedule. The size threshold avoids
-small loops where the additional traversal outweighs vector math.
+pointwise math, and a reduction term that is either already stored to an owned array at the current
+index or materializable into a small local scratch array (`32..=256` iterations). The second
+traversal reads that array and adds in the original order without enabling floating-point
+reassociation. Calls, failures, cross-index writes, unresolved aliases, and reduction-dependent
+rendering retain the original schedule. The size threshold avoids small loops where the additional
+traversal outweighs vector math.
 
 Peeling requires a nonempty fixed forward loop of at least 32 iterations with an unchanged,
 unescaped induction variable and no early exits or nested loops in its body. Equality/inequality
@@ -426,6 +428,17 @@ Ordering proofs reuse each immutable value's unconditional bounds instead of dup
 as path constraints for every ranged load or constant assignment. Only tighter copy-specific
 refinements enter the current path's constraints, preserving scope without accumulating unrelated
 load history.
+`analysis/float_bounds.rs` complements integer ranges with outward-rounded IEEE-754 floating-point
+interval and non-NaN analysis (accounting for FTZ/DAZ subnormal flushing and read-only `init`
+scratch state), feeding `passes/bounds_proofs/float_casts.rs` to prove integer ranges through
+saturating float-to-integer casts and narrow clamped index chains.
+`passes/settled_loop.rs` versions the top-level sample loop when a closed transition cone of
+loop-carried control/smoother states reaches a fixed point, emitting a signed-zero-safe entry
+guard so the settled fast path hoists invariant control math out of the inner sample loop while
+falling back to the original loop during transitions. Portable MIR owns source-level fixed-point
+cones shared by both Binaryen and LLVM; LLVM lowering tags the resulting fallback branch
+(`onda.settled_fallback`) so the LLVM-side `settled_loop` pass avoids re-versioning it and focuses
+on post-inlining/SROA state promotion, fast-math error-decay snapping, and IR-exposed smoothers.
 Source `for` variables default to `i32` and may explicitly select `i32` or `i64`. Constant loops use
 the selected induction width and a compile-time-computed final iteration, so every increment is
 proven not to overflow without adding a checked-arithmetic branch. Dynamic loops also retain the
@@ -506,10 +519,15 @@ on one backend's optimizer.
 
 LLVM codegen carries MIR facts into function, parameter, and call-site attributes: memory-free or
 read-only functions, reference read/write direction, no-capture/non-null/dereferenceable pointers,
-non-throwing/non-allocating behavior, constant ranges for process and ranged value arguments, and
-`!range` metadata on direct loads from ranged locals, parameters, interface parameters, and state. It then
-applies the standard target-aware O3 pipeline, including LLVM's ordinary loop and SLP vectorization
-decisions. Neither vector width nor reassociation is forced. Shared pointwise audio legality checks
+non-throwing/non-allocating behavior, constant ranges for process and ranged value arguments,
+TBAA/scoped alias metadata separating state, descriptors, and host audio I/O (while allowing
+in-place audio aliasing), and `!range` metadata on direct loads from ranged locals, parameters,
+interface parameters, and state. At O2/O3 it runs a multi-stage target-aware pipeline: Stage 1
+scalar O3 cleanup, DSP IR passes (constant-state promotion, settled-loop versioning, loop
+distribution, invariant `frem` hoisting, affine phasor elimination, and ring/delay decoupling),
+Stage 3 full O3 with LLVM loop and SLP vectorization, target-aware SLEEF vector math linking, and
+post-O3 bounded `fptosi` lowering, wavefront cascade vectorization, and recurrence-height
+minimization. Shared pointwise audio legality checks
 use transitive effects to admit scalar value-only helpers with no memory effects, failure paths,
 or unproved termination; loop-written results must be defined before use. These checks
 permit native loop versioning for disjoint or exactly equal audio bindings; pairs involving a write

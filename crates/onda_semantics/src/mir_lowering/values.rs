@@ -415,6 +415,7 @@ impl<'a> FunctionLowerer<'a> {
             Rvalue::Cast {
                 value: value.value,
                 to: scalar_type(to),
+                exact_int: false,
             },
             location,
         );

@@ -57,6 +57,7 @@ impl Affine {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Object {
     State(StateId),
+    Local(LocalId),
     Constant(ConstDataId),
     Reference(usize),
 }
@@ -143,7 +144,12 @@ pub(super) struct MemoryFacts {
 }
 
 impl MemoryFacts {
-    fn new(program: &Program, memory: &MemoryAnalysis, id: FunctionId) -> Self {
+    fn new(
+        program: &Program,
+        memory: &MemoryAnalysis,
+        function_facts: &super::FunctionFacts,
+        id: FunctionId,
+    ) -> Self {
         let function = &program.functions[id.index()];
         let mut facts = Self {
             parameters: vec![Symbol::Unknown; function.params.len()],
@@ -173,18 +179,32 @@ impl MemoryFacts {
         // origins include every definition and discard writable descriptor escapes,
         // so the alternatives cover every view regardless of where it was assigned.
         for (index, local) in function.locals.iter().enumerate() {
+            let local_id = LocalId::new(index as u32);
+            if let Type::Array { element, len } = program.types[local.ty.index()] {
+                if matches!(program.types[element.index()], Type::Scalar(_))
+                    && !function_facts.array_storage_escapes(local_id)
+                {
+                    facts.locals.insert(
+                        local_id,
+                        Symbol::Region(Region {
+                            object: Object::Local(local_id),
+                            offset: 0,
+                            len: i64::from(len),
+                        }),
+                    );
+                }
+                continue;
+            }
             if !matches!(program.types[local.ty.index()], Type::Slice { .. }) {
                 continue;
             }
             let origins = memory
-                .slice(id, Value::Local(LocalId::new(index as u32)))
+                .slice(id, Value::Local(local_id))
                 .expect("memory analysis covers every local");
             if let Some(region) =
                 known_region(program, local.ty, origins, &mut facts.reference_regions)
             {
-                facts
-                    .locals
-                    .insert(LocalId::new(index as u32), Symbol::Region(region));
+                facts.locals.insert(local_id, Symbol::Region(region));
             }
         }
         facts
@@ -248,7 +268,7 @@ pub(super) fn prove_counted(
     }
     let facts = analysis
         .memory_facts
-        .get_or_init(|| MemoryFacts::new(program, analysis.memory, *id));
+        .get_or_init(|| MemoryFacts::new(program, analysis.memory, &analysis.facts, *id));
     let mut frame = Frame {
         function,
         parameters: Cow::Borrowed(&facts.parameters),
@@ -533,6 +553,7 @@ impl<'a> Proof<'a> {
             Rvalue::Cast {
                 value,
                 to: ScalarType::I32 | ScalarType::I64,
+                ..
             } if frame.value(*value).index().is_some() => {
                 self.within_type(frame.value(*value).index()?, ty)?
             }

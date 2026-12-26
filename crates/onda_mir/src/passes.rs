@@ -19,6 +19,7 @@ mod loop_distribution;
 mod loop_peeling;
 pub(crate) mod parameter_pruning;
 mod range_wrap;
+mod settled_loop;
 mod state_promotion;
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -250,6 +251,7 @@ pub fn optimize(
     // one trusted internal pipeline, so retain the proof status during the
     // fixed point and validate the completed program once rather than
     // rescanning a large MIR after each cleanup round.
+    let mut ran_settled = false;
     loop {
         let mut stats = PassStats {
             iterations: 1,
@@ -276,6 +278,12 @@ pub fn optimize(
         let changed = stats.changed();
         total.merge(stats);
         if !changed {
+            if !ran_settled {
+                ran_settled = true;
+                if settled_loop::version_settled_process_loop(&mut raw, &mut total) {
+                    continue;
+                }
+            }
             // Lower wraps after range and bounds analysis have used the
             // intrinsic. Another cleanup round canonicalizes the new values.
             let lowered = range_wrap::lower_power_of_two(&mut raw);
@@ -295,15 +303,27 @@ pub fn optimize(
 pub fn schedule_vector_loops(
     program: &OptimizedProgram,
 ) -> Result<(Cow<'_, OptimizedProgram>, PassStats), Vec<ValidationError>> {
+    schedule_vector_loops_with_scratch(program, true)
+}
+
+pub fn schedule_vector_loops_with_scratch(
+    program: &OptimizedProgram,
+    allow_scratch: bool,
+) -> Result<(Cow<'_, OptimizedProgram>, PassStats), Vec<ValidationError>> {
     let mut stats = PassStats::default();
     let peeling = loop_peeling::Plan::new(program);
-    if peeling.is_empty() && !loop_distribution::is_applicable(program) {
+    if peeling.is_empty() && !loop_distribution::is_applicable(program, allow_scratch) {
         return Ok((Cow::Borrowed(program), stats));
     }
     let mut raw = program.as_program().clone();
     peeling.apply(&mut raw, &mut stats);
-    loop_distribution::distribute(&mut raw, &mut stats);
-    let validated = crate::validate::revalidate_owned(raw, program.program.producer_proofs())?;
+    loop_distribution::distribute(&mut raw, allow_scratch, &mut stats);
+    let proofs = if stats.distributed_loops > 0 {
+        crate::validate::ProducerProofStatus::Trusted
+    } else {
+        program.program.producer_proofs()
+    };
+    let validated = crate::validate::revalidate_owned(raw, proofs)?;
     Ok((Cow::Owned(OptimizedProgram::new(validated)), stats))
 }
 
@@ -1668,7 +1688,7 @@ fn fold_rvalue(rvalue: &Rvalue) -> Option<ScalarValue> {
         Rvalue::Compare { op, lhs, rhs } => {
             fold_compare(*op, constant(*lhs)?, constant(*rhs)?).map(ScalarValue::Bool)
         }
-        Rvalue::Cast { value, to } => fold_cast(constant(*value)?, *to),
+        Rvalue::Cast { value, to, .. } => fold_cast(constant(*value)?, *to),
         Rvalue::Intrinsic { intrinsic, args } => {
             let args = args
                 .iter()
@@ -3299,5 +3319,192 @@ mod tests {
                     ..
                 }] if value.to_bits() == 0)
         ));
+    }
+
+    #[test]
+    fn schedule_vector_loops_promotes_proofs_for_untrusted_scratch_distribution() {
+        let mut program = Program::new(
+            CompileConfig {
+                sample_rate: 48_000.0,
+                block_size: 16,
+            },
+            FunctionId::new(0),
+            FunctionId::new(1),
+        );
+        let i32_ty = TypeId::new(0);
+        let f32_ty = TypeId::new(1);
+        let bool_ty = TypeId::new(2);
+        program.types = vec![
+            Type::Scalar(ScalarType::I32),
+            Type::Scalar(ScalarType::F32),
+            Type::Scalar(ScalarType::Bool),
+        ];
+        program.interface.outputs.push(crate::Output {
+            name: "out1".to_owned(),
+            ty: f32_ty,
+        });
+        let init = function("init", FunctionKind::Init);
+        let mut process = function("process", FunctionKind::Process);
+        process.params = process_function_params(i32_ty);
+        // %0 = i, %1 = acc, %2 = idx, %3 = fi, %4 = term, %5 = next_acc, %6 = cond
+        process.locals = vec![
+            Local {
+                name: Some("i".into()),
+                ty: i32_ty,
+                integer_range: None,
+            },
+            Local {
+                name: Some("acc".into()),
+                ty: f32_ty,
+                integer_range: None,
+            },
+            Local {
+                name: Some("idx".into()),
+                ty: i32_ty,
+                integer_range: None,
+            },
+            Local {
+                name: Some("fi".into()),
+                ty: f32_ty,
+                integer_range: None,
+            },
+            Local {
+                name: Some("term".into()),
+                ty: f32_ty,
+                integer_range: None,
+            },
+            Local {
+                name: Some("next_acc".into()),
+                ty: f32_ty,
+                integer_range: None,
+            },
+            Local {
+                name: Some("cond".into()),
+                ty: bool_ty,
+                integer_range: None,
+            },
+        ];
+        process.body.statements = vec![
+            Statement {
+                source: SourceSpan::UNKNOWN,
+                kind: StatementKind::Assign {
+                    destination: Place::local(LocalId::new(1)),
+                    value: Rvalue::Use(Value::Constant(ScalarValue::F32(0.0))),
+                },
+            },
+            Statement {
+                source: SourceSpan::UNKNOWN,
+                kind: StatementKind::Assign {
+                    destination: Place::local(LocalId::new(0)),
+                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
+                },
+            },
+            Statement {
+                source: SourceSpan::UNKNOWN,
+                kind: StatementKind::Loop {
+                    body: Block {
+                        statements: vec![
+                            Statement {
+                                source: SourceSpan::UNKNOWN,
+                                kind: StatementKind::Assign {
+                                    destination: Place::local(LocalId::new(2)),
+                                    value: Rvalue::Use(Value::Local(LocalId::new(0))),
+                                },
+                            },
+                            Statement {
+                                source: SourceSpan::UNKNOWN,
+                                kind: StatementKind::Assign {
+                                    destination: Place::local(LocalId::new(3)),
+                                    value: Rvalue::Cast {
+                                        value: Value::Local(LocalId::new(2)),
+                                        to: ScalarType::F32,
+                                        exact_int: false,
+                                    },
+                                },
+                            },
+                            Statement {
+                                source: SourceSpan::UNKNOWN,
+                                kind: StatementKind::Assign {
+                                    destination: Place::local(LocalId::new(4)),
+                                    value: Rvalue::Intrinsic {
+                                        intrinsic: Intrinsic::Sin,
+                                        args: vec![Value::Local(LocalId::new(3))],
+                                    },
+                                },
+                            },
+                            Statement {
+                                source: SourceSpan::UNKNOWN,
+                                kind: StatementKind::Assign {
+                                    destination: Place::local(LocalId::new(5)),
+                                    value: Rvalue::Binary {
+                                        op: BinaryOp::Add,
+                                        lhs: Value::Local(LocalId::new(1)),
+                                        rhs: Value::Local(LocalId::new(4)),
+                                    },
+                                },
+                            },
+                            Statement {
+                                source: SourceSpan::UNKNOWN,
+                                kind: StatementKind::Assign {
+                                    destination: Place::local(LocalId::new(1)),
+                                    value: Rvalue::Use(Value::Local(LocalId::new(5))),
+                                },
+                            },
+                            Statement {
+                                source: SourceSpan::UNKNOWN,
+                                kind: StatementKind::Assign {
+                                    destination: Place::local(LocalId::new(6)),
+                                    value: Rvalue::Compare {
+                                        op: CompareOp::Equal,
+                                        lhs: Value::Local(LocalId::new(0)),
+                                        rhs: Value::Constant(ScalarValue::I32(31)),
+                                    },
+                                },
+                            },
+                            Statement {
+                                source: SourceSpan::UNKNOWN,
+                                kind: StatementKind::If {
+                                    condition: Value::Local(LocalId::new(6)),
+                                    then_block: Block {
+                                        statements: vec![Statement {
+                                            source: SourceSpan::UNKNOWN,
+                                            kind: StatementKind::Break,
+                                        }],
+                                    },
+                                    else_block: Block {
+                                        statements: vec![Statement {
+                                            source: SourceSpan::UNKNOWN,
+                                            kind: StatementKind::Assign {
+                                                destination: Place::local(LocalId::new(0)),
+                                                value: Rvalue::Binary {
+                                                    op: BinaryOp::Add,
+                                                    lhs: Value::Local(LocalId::new(0)),
+                                                    rhs: Value::Constant(ScalarValue::I32(1)),
+                                                },
+                                            },
+                                        }],
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                },
+            },
+        ];
+        program.functions = vec![init, process];
+
+        let validated = crate::validate_owned(program).expect("untrusted fixture is valid");
+        let optimized = OptimizedProgram::new(validated);
+        assert_eq!(
+            optimized.program.producer_proofs(),
+            crate::validate::ProducerProofStatus::Absent
+        );
+        let (scheduled, stats) = super::schedule_vector_loops(&optimized)
+            .expect("scratch loop distribution on untrusted MIR must revalidate");
+        assert_eq!(stats.distributed_loops, 1);
+        assert_eq!(
+            scheduled.program.producer_proofs(),
+            crate::validate::ProducerProofStatus::Trusted
+        );
     }
 }

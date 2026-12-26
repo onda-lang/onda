@@ -578,8 +578,16 @@ fn format_rvalue(value: &Rvalue) -> String {
             format_value(*lhs),
             format_value(*rhs)
         ),
-        Rvalue::Cast { value, to } => {
-            format!("cast {} to {}", format_value(*value), to.name())
+        Rvalue::Cast {
+            value,
+            to,
+            exact_int,
+        } => {
+            if *exact_int {
+                format!("cast exact_int {} to {}", format_value(*value), to.name())
+            } else {
+                format!("cast {} to {}", format_value(*value), to.name())
+            }
         }
         Rvalue::Intrinsic { intrinsic, args } => format!(
             "intrinsic {}({})",

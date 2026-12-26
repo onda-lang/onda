@@ -17,6 +17,7 @@ import {
   PRINT_BATCH_OVERFLOW_OFFSET,
   INIT_ALL_GLOBAL,
   POINTER_GLOBALS,
+  decodeFloatLiteral,
 } from "./shared.js";
 
 export class MirCompilerLowering extends MirCompilerCore {
@@ -995,12 +996,15 @@ export class MirCompilerLowering extends MirCompilerCore {
           this.compileValue(data.rhs, context),
         );
       }
-      case "cast":
+      case "cast": {
+        const from = this.valueScalarType(data.value, context);
         return this.compileCast(
-          this.valueScalarType(data.value, context),
+          from,
           data.to,
           this.compileValue(data.value, context),
+          Boolean(data.exact_int),
         );
+      }
       case "intrinsic":
         return this.compileIntrinsic(data, expectedScalar, context);
       case "init_all":
@@ -2341,5 +2345,12 @@ export class MirCompilerLowering extends MirCompilerCore {
       };
     }
     this.fail(`unknown bounds mode '${String(bounds)}'`);
+  }
+
+  constantFloatValue(value) {
+    if (value?.kind !== "constant") return null;
+    if (value.data?.type !== "f32" && value.data?.type !== "f64") return null;
+    const decoded = decodeFloatLiteral(value.data.value, value.data.type, this);
+    return Number.isFinite(decoded) ? decoded : null;
   }
 }

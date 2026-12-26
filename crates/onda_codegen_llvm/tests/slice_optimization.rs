@@ -355,9 +355,10 @@ block:
     );
     let vectors: Vec<_> = ir
         .lines()
-        // This program's vector loads only read state. Audio output stores
-        // retain the host's natural alignment and must not inherit this fact.
-        .filter(|line| line.contains("load <"))
+        // This program's slice-loop vector loads only read state. Ignore any
+        // `VectorCombine`-widened scalar load of `dst[3]` (byte offset 12,
+        // legitimately align 4) used only as a splat source.
+        .filter(|line| line.contains("load <") && !line.contains("%array_element"))
         .collect();
     assert!(!vectors.is_empty(), "slice loop did not vectorize: {ir}");
     for access in vectors {

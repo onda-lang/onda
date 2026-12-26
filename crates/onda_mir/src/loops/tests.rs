@@ -203,3 +203,46 @@ fn reusing_an_induction_local_preserves_each_loops_memory_proof() {
     let facts = facts::FunctionFacts::new(&program.functions[1]);
     assert!(!facts.locals[0].unit_induction());
 }
+
+#[test]
+fn singleton_slice_fill_on_scalar_local_still_escapes_storage() {
+    let mut program = repeated_loops(1);
+    let slice_ty = TypeId::new(program.types.len() as u32);
+    program.types.push(Type::Slice {
+        element: ScalarType::I32,
+        access: AccessMode::ReadWrite,
+    });
+    let func = &mut program.functions[1];
+    let slice_local = LocalId::new(func.locals.len() as u32);
+    func.locals.push(Local {
+        name: Some("s".into()),
+        ty: slice_ty,
+        integer_range: None,
+    });
+    // Overwrite scalar induction local %0 via a singleton slice fill.
+    func.body.statements.insert(
+        1,
+        statement(StatementKind::Assign {
+            destination: Place::local(slice_local),
+            value: Rvalue::MakeSlice {
+                source: SliceSource::Place(Place::local(LocalId::new(0))),
+                start: Value::Constant(ScalarValue::I32(0)),
+                len: Value::Constant(ScalarValue::I32(1)),
+                bounds: BoundsMode::Unchecked,
+                access: AccessMode::ReadWrite,
+            },
+        }),
+    );
+    func.body.statements.insert(
+        2,
+        statement(StatementKind::SliceFill {
+            destination: Value::Local(slice_local),
+            value: Value::Constant(ScalarValue::I32(99)),
+        }),
+    );
+    let facts = facts::FunctionFacts::new(func);
+    assert!(
+        facts.storage_escapes(LocalId::new(0)),
+        "scalar local mutated through singleton SliceFill must remain escaped"
+    );
+}

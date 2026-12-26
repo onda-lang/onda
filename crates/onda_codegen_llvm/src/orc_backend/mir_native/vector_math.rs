@@ -43,6 +43,15 @@ impl Library {
     pub(super) fn is_available(self) -> bool {
         self.variants.iter().any(Option::is_some)
     }
+
+    pub(super) fn max_f32_lanes(self) -> Option<u32> {
+        self.variants
+            .into_iter()
+            .flatten()
+            .map(|(_, bytes)| bytes / 4)
+            .max()
+            .filter(|&lanes| lanes >= 2)
+    }
 }
 
 // VFABI mappings refer to declarations by name. Keep those declarations alive

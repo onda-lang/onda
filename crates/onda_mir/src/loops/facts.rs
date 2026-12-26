@@ -12,6 +12,7 @@ pub(super) struct LocalFacts {
     call_result: bool,
     pub escaped: bool,
     pub induction_escaped: bool,
+    pub non_fill_escaped: bool,
 }
 
 impl LocalFacts {
@@ -39,6 +40,12 @@ impl FunctionFacts {
         facts.escaped || facts.induction_escaped
     }
 
+    /// Whether a local array escapes through any reference, call, or slice other
+    /// than a top-level (non-loop) `SliceFill`-only initialization view.
+    pub fn array_storage_escapes(&self, local: LocalId) -> bool {
+        self.locals[local.index()].non_fill_escaped
+    }
+
     pub fn new(function: &Function) -> Self {
         let mut facts = Self {
             locals: (0..function.locals.len())
@@ -48,8 +55,70 @@ impl FunctionFacts {
             #[cfg(test)]
             visits: 0,
         };
-        let mut pending = vec![&function.body];
-        while let Some(block) = pending.pop() {
+        // Collect slice locals that are ONLY ever used as the target of a
+        // non-loop `SliceFill` (canonical array zero-initialization) so
+        // `array_storage_escapes` can still track local array independence
+        // without weakening scalar `escaped`/`induction_escaped` invariants.
+        let mut fill_only_slices = vec![true; function.locals.len()];
+        let mut saw_fill_use = vec![false; function.locals.len()];
+        {
+            let mut scan: Vec<(&Block, bool)> = vec![(&function.body, false)];
+            while let Some((block, in_loop)) = scan.pop() {
+                for statement in &block.statements {
+                    match &statement.kind {
+                        StatementKind::SliceFill {
+                            destination: Value::Local(slice_local),
+                            value,
+                        } => {
+                            if in_loop {
+                                fill_only_slices[slice_local.index()] = false;
+                            } else {
+                                saw_fill_use[slice_local.index()] = true;
+                            }
+                            if let Value::Local(v) = value {
+                                fill_only_slices[v.index()] = false;
+                            }
+                        }
+                        StatementKind::If {
+                            condition,
+                            then_block,
+                            else_block,
+                        } => {
+                            if let Value::Local(c) = condition {
+                                fill_only_slices[c.index()] = false;
+                            }
+                            scan.push((then_block, in_loop));
+                            scan.push((else_block, in_loop));
+                        }
+                        StatementKind::Loop { body } => scan.push((body, true)),
+                        _ => {
+                            let mut reads = std::collections::HashSet::new();
+                            crate::local_references::collect_direct_local_reads(
+                                statement, &mut reads,
+                            );
+                            for r in reads {
+                                fill_only_slices[r.index()] = false;
+                            }
+                            if let StatementKind::Assign {
+                                destination:
+                                    Place {
+                                        base: PlaceBase::Local(dst),
+                                        projections,
+                                    },
+                                ..
+                            } = &statement.kind
+                            {
+                                if !projections.is_empty() {
+                                    fill_only_slices[dst.index()] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut pending: Vec<(&Block, bool)> = vec![(&function.body, false)];
+        while let Some((block, in_loop)) = pending.pop() {
             for (position, statement) in block.statements.iter().enumerate() {
                 #[cfg(test)]
                 {
@@ -93,6 +162,13 @@ impl FunctionFacts {
                         if super::assigned_local(statement).is_some() {
                             facts.locals[local.index()].escaped = true;
                         }
+                        let init_only = !in_loop
+                            && super::assigned_local(statement).is_some_and(|(dst, _)| {
+                                saw_fill_use[dst.index()] && fill_only_slices[dst.index()]
+                            });
+                        if !init_only {
+                            facts.locals[local.index()].non_fill_escaped = true;
+                        }
                     }
                     StatementKind::Call { results, args, .. } => {
                         for local in results {
@@ -105,6 +181,7 @@ impl FunctionFacts {
                             }) = argument
                             {
                                 facts.locals[local.index()].induction_escaped = true;
+                                facts.locals[local.index()].non_fill_escaped = true;
                             }
                         }
                         facts.escape_arguments(args);
@@ -116,13 +193,16 @@ impl FunctionFacts {
                         {
                             facts.resets.insert(body, start);
                         }
-                        pending.push(body);
+                        pending.push((body, true));
                     }
                     StatementKind::If {
                         then_block,
                         else_block,
                         ..
-                    } => pending.extend([then_block, else_block]),
+                    } => {
+                        pending.push((then_block, in_loop));
+                        pending.push((else_block, in_loop));
+                    }
                     _ => {}
                 }
             }
@@ -137,6 +217,7 @@ impl FunctionFacts {
             {
                 if let PlaceBase::Local(local) = place.base {
                     self.locals[local.index()].escaped = true;
+                    self.locals[local.index()].non_fill_escaped = true;
                 }
             }
         }

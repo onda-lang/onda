@@ -40,7 +40,7 @@ pub use messagepack::{
 };
 pub use passes::{
     canonicalize, optimize, prune_dead_values_and_parameters, schedule_vector_loops,
-    OptimizedProgram, PassStats,
+    schedule_vector_loops_with_scratch, OptimizedProgram, PassStats,
 };
 
 /// Removes parameters that are not referenced by internal MIR functions and
@@ -79,7 +79,8 @@ pub const PROCESSOR_FULL_BLOCK: i32 = onda_processor_abi::PROCESSOR_FULL_BLOCK a
 pub const PROCESS_PARAM_NAMES: [&str; PROCESS_PARAM_COUNT] = ["start_frame", "frames", "flags"];
 pub use analysis::{
     analyze_buffer_writes, analyze_effects, analyze_integer_ranges, analyze_program_integer_ranges,
-    analyze_program_integer_ranges_with_effects, BufferWriteAnalysis, BufferWriteAnalysisError,
-    EffectAnalysis, FunctionEffects, FunctionRangeAnalysis, IntegerRange, MemoryRegionSet,
+    analyze_program_integer_ranges_with_effects, cast_fits_exact_int, cast_integer_range,
+    exact_signed_int_bounds, BufferWriteAnalysis, BufferWriteAnalysisError, EffectAnalysis,
+    FloatBounds, FunctionEffects, FunctionRangeAnalysis, IntegerRange, MemoryRegionSet,
     ProgramRangeAnalysis, ReferenceEffects,
 };

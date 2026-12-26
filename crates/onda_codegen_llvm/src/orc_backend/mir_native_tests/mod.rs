@@ -1,7 +1,10 @@
+use super::host_abi::{abi_const_ptr, abi_mut_ptr, validate_buffer_abi};
 use super::*;
+use crate::{RuntimeError, RuntimeState};
 
 mod buffer_maps;
 mod control_flow;
+mod dsp_optimizations;
 mod reference_alignment;
 mod structured_data;
 
@@ -2247,6 +2250,7 @@ sample:
                         Rvalue::Cast {
                             value: onda_mir::Value::Local(source_local),
                             to: onda_mir::ScalarType::I32,
+                            ..
                         },
                 } = &statement.kind
                 else {
@@ -2378,6 +2382,10 @@ sample:
     )
     .expect("direct buffer reads should emit LLVM IR");
 
+    let process_ir = ir
+        .split("define ")
+        .find(|section| section.contains("@onda_process("))
+        .expect("IR should contain @onda_process");
     for (name, load) in [
         ("read pointer", "buffer_ptr"),
         ("frame count", "buffer_frames"),
@@ -2385,16 +2393,17 @@ sample:
         ("sample rate", "buffer_sample_rate"),
     ] {
         assert_eq!(
-            ir.lines()
+            process_ir
+                .lines()
                 .filter(|line| line.contains(load) && line.contains(" = load "))
                 .count(),
             1,
             "direct buffer {name} should be loaded once per process entry"
         );
     }
-    assert!(ir.contains("buffer_load") && ir.contains("align 4"));
+    assert!(process_ir.contains("buffer_load") && process_ir.contains("align 4"));
     assert!(
-        ir.contains("!noalias !") && ir.contains("!alias.scope !"),
+        process_ir.contains("!noalias !") && process_ir.contains("!alias.scope !"),
         "external-buffer, descriptor, and audio-output accesses should carry host-region scopes"
     );
     let metadata_id = |line: &str, attachment: &str| {
@@ -2408,7 +2417,7 @@ sample:
             .and_then(|id| id.parse::<usize>().ok())
             .expect("metadata attachment should have a numeric id")
     };
-    let descriptor_scope = ir
+    let descriptor_scope = process_ir
         .lines()
         .find(|line| {
             line.contains("buffer_ptr")
@@ -2417,12 +2426,12 @@ sample:
         })
         .map(|line| metadata_id(line, "!alias.scope !"))
         .expect("buffer descriptor load should have an alias scope");
-    let buffer_noalias = ir
+    let buffer_noalias = process_ir
         .lines()
         .find(|line| line.contains("buffer_load") && line.contains("!noalias !"))
         .map(|line| metadata_id(line, "!noalias !"))
         .expect("buffer sample load should have a noalias scope");
-    let output_scope = ir
+    let output_scope = process_ir
         .lines()
         .find(|line| line.contains("store float") && line.contains("!alias.scope !"))
         .map(|line| metadata_id(line, "!alias.scope !"))
@@ -2466,6 +2475,10 @@ sample:
     )
     .expect("buffer collection reads should emit LLVM IR");
 
+    let process_ir = ir
+        .split("define ")
+        .find(|section| section.contains("@onda_process("))
+        .expect("IR should contain @onda_process");
     for (name, load, expected) in [
         ("read pointer", "buffer_ptr", 3),
         ("frame count", "buffer_frames", 3),
@@ -2473,7 +2486,8 @@ sample:
         ("sample rate", "buffer_sample_rate", 1),
     ] {
         assert_eq!(
-            ir.lines()
+            process_ir
+                .lines()
                 .filter(|line| line.contains(load) && line.contains(" = load "))
                 .count(),
             expected,
@@ -2527,18 +2541,23 @@ sample:
     )
     .expect("forwarded buffer collection reads should emit LLVM IR");
 
+    let process_ir = ir
+        .split("define ")
+        .find(|section| section.contains("@onda_process("))
+        .expect("IR should contain @onda_process");
     for (name, load) in [
         ("read pointer", "buffer_ptr"),
         ("frame count", "buffer_frames"),
         ("dynamic channel count", "buffer_channels"),
     ] {
         assert_eq!(
-                ir.lines()
-                    .filter(|line| line.contains(load) && line.contains(" = load "))
-                    .count(),
-                2,
-                "each constant or invariant forwarded collection {name} should be loaded once per process entry"
-            );
+            process_ir
+                .lines()
+                .filter(|line| line.contains(load) && line.contains(" = load "))
+                .count(),
+            2,
+            "each constant or invariant forwarded collection {name} should be loaded once per process entry"
+        );
     }
     assert!(
         ir.contains("onda.buffer_descriptors"),

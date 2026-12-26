@@ -77,9 +77,10 @@ pub(super) fn reference_alignment(
 }
 
 pub(super) struct StateAliasScopes {
-    lists: HashMap<Origins, (LLVMValueRef, LLVMValueRef)>,
+    lists: HashMap<Origins, (LLVMValueRef, LLVMValueRef, LLVMValueRef)>,
     alias_kind: u32,
     noalias_kind: u32,
+    tbaa_kind: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -124,6 +125,14 @@ fn accessed_origins(program: &onda_mir::OptimizedProgram) -> Vec<Origins> {
                     StatementKind::SliceStore { slice: source, .. } => {
                         origins.extend(slice(*source));
                     }
+                    StatementKind::ControlOutputStore { output, .. } => {
+                        let mirror = program.interface.control_outputs[output.index()].mirror;
+                        let control_place = Place {
+                            base: PlaceBase::State(mirror),
+                            projections: Vec::new(),
+                        };
+                        origins.extend(place(&control_place));
+                    }
                     StatementKind::If {
                         then_block,
                         else_block,
@@ -144,6 +153,7 @@ impl StateAliasScopes {
     pub(super) unsafe fn new(
         context: LLVMContextRef,
         program: &onda_mir::OptimizedProgram,
+        host_scopes: &HostAliasScopes,
     ) -> Self {
         let origins = accessed_origins(program);
         let plan = scopes::Plan::new(&origins);
@@ -157,35 +167,123 @@ impl StateAliasScopes {
                 scopes.push(self_referential_metadata_node(context, &[domain, label]));
             }
         }
-        let list = |indices: &[usize]| {
-            if indices.is_empty() {
+        let make_list = |indices: &[usize], extra: &[LLVMMetadataRef]| {
+            if indices.is_empty() && extra.is_empty() {
                 null_mut()
             } else {
                 let mut nodes: Vec<_> = indices.iter().map(|&index| scopes[index]).collect();
+                nodes.extend_from_slice(extra);
                 LLVMMetadataAsValue(
                     context,
                     LLVMMDNodeInContext2(context, nodes.as_mut_ptr(), nodes.len()),
                 )
             }
         };
+        let state_host_alias = [host_scopes.state_scope];
+        let state_host_noalias = [
+            host_scopes.audio_outputs_scope,
+            host_scopes.audio_inputs_scope,
+            host_scopes.buffer_descriptors_scope,
+            host_scopes.external_buffers_scope,
+        ];
+        // Build an inlining-immune TBAA hierarchy over owned state slots.
+        // Unlike `!alias.scope`, LLVM's inliner preserves `!tbaa` verbatim
+        // across function boundaries, keeping inlined helper methods separated
+        // from host audio/buffer I/O and from disjoint state families.
+        let state_count = program.state.len();
+        let mut parent: Vec<usize> = (0..state_count).collect();
+        fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for origin in &origins {
+            if origin.only_states && origin.states.len() >= 2 {
+                let first = uf_find(&mut parent, origin.states[0].index());
+                for &state in &origin.states[1..] {
+                    let root = uf_find(&mut parent, state.index());
+                    if root != first {
+                        parent[root] = first;
+                    }
+                }
+            }
+        }
+        let zero_i64 = LLVMValueAsMetadata(LLVMConstInt(LLVMInt64TypeInContext(context), 0, 0));
+        let make_tbaa_node = |name: &str, parent_node: LLVMMetadataRef| {
+            let label = LLVMMDStringInContext2(context, name.as_ptr().cast(), name.len());
+            let mut ops = [label, parent_node, zero_i64];
+            LLVMMDNodeInContext2(context, ops.as_mut_ptr(), ops.len())
+        };
+        let make_tbaa_tag = |node: LLVMMetadataRef| {
+            let mut ops = [node, node, zero_i64];
+            LLVMMetadataAsValue(
+                context,
+                LLVMMDNodeInContext2(context, ops.as_mut_ptr(), ops.len()),
+            )
+        };
+        let mut component_sizes = vec![0usize; state_count];
+        for i in 0..state_count {
+            let root = uf_find(&mut parent, i);
+            component_sizes[root] += 1;
+        }
+        let mut component_nodes: HashMap<usize, LLVMMetadataRef> = HashMap::new();
+        let mut component_tags: HashMap<usize, LLVMValueRef> = HashMap::new();
+        for (root, &size) in component_sizes.iter().enumerate() {
+            if size >= 2 {
+                let name = format!("onda.state.group.{root}");
+                let node = make_tbaa_node(&name, host_scopes.tbaa_state_node);
+                component_nodes.insert(root, node);
+                component_tags.insert(root, make_tbaa_tag(node));
+            }
+        }
+        let mut slot_tags = vec![null_mut(); state_count];
+        for (index, slot_tag) in slot_tags.iter_mut().enumerate() {
+            let root = uf_find(&mut parent, index);
+            let parent_node = component_nodes
+                .get(&root)
+                .copied()
+                .unwrap_or(host_scopes.tbaa_state_node);
+            let name = format!("onda.state.slot.{index}");
+            let node = make_tbaa_node(&name, parent_node);
+            *slot_tag = make_tbaa_tag(node);
+        }
+
         let lists = origins
             .into_iter()
             .zip(plan.lists)
             .map(|(origins, lists)| {
                 // Mixed origins can share non-state storage. Their scoped negative
                 // facts remain useful against exclusively owned-state accesses.
-                let alias = if origins.only_states {
-                    list(&lists.alias)
+                // Exclusively owned-state accesses also belong to the ABI-disjoint
+                // `onda.state` host region, so host audio and external-buffer
+                // accesses never clobber state loads or block state promotion.
+                let (alias, noalias, tbaa) = if origins.only_states {
+                    let tbaa = match origins.states.as_slice() {
+                        [only] => slot_tags[only.index()],
+                        [first, ..] => {
+                            let root = uf_find(&mut parent, first.index());
+                            component_tags.get(&root).copied().unwrap_or(null_mut())
+                        }
+                        [] => null_mut(),
+                    };
+                    (
+                        make_list(&lists.alias, &state_host_alias),
+                        make_list(&lists.noalias, &state_host_noalias),
+                        tbaa,
+                    )
                 } else {
-                    null_mut()
+                    (null_mut(), make_list(&lists.noalias, &[]), null_mut())
                 };
-                (origins, (alias, list(&lists.noalias)))
+                (origins, (alias, noalias, tbaa))
             })
             .collect();
         Self {
             lists,
             alias_kind: LLVMGetMDKindIDInContext(context, c"alias.scope".as_ptr(), 11),
             noalias_kind: LLVMGetMDKindIDInContext(context, c"noalias".as_ptr(), 7),
+            tbaa_kind: host_scopes.tbaa_kind,
         }
     }
 
@@ -197,7 +295,7 @@ impl StateAliasScopes {
         let Some(origins) = Origins::new(origins) else {
             return;
         };
-        let &(alias, noalias) = self
+        let &(alias, noalias, tbaa) = self
             .lists
             .get(&origins)
             .expect("collected state alias origins");
@@ -206,6 +304,9 @@ impl StateAliasScopes {
         }
         if !noalias.is_null() {
             LLVMSetMetadata(instruction, self.noalias_kind, noalias);
+        }
+        if !tbaa.is_null() {
+            LLVMSetMetadata(instruction, self.tbaa_kind, tbaa);
         }
     }
 }

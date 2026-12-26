@@ -366,8 +366,7 @@ fn pointwise_audio_loop(analysis: &LoopAnalysis<'_>, block: &Block) -> Option<Po
             }
             Rvalue::Cast { value, .. } => valid(*value),
             Rvalue::Intrinsic { intrinsic, args } => {
-                !matches!(intrinsic, Intrinsic::RangeClamp | Intrinsic::RangeWrap)
-                    && args.iter().all(|value| valid(*value))
+                *intrinsic != Intrinsic::RangeWrap && args.iter().all(|value| valid(*value))
             }
             Rvalue::Load(Place {
                 base: PlaceBase::State(_) | PlaceBase::Param(_),

@@ -1,6 +1,8 @@
-//! Separate an ordered sum from independent, already-materialized rendering.
-//! No scratch storage or reassociation is introduced. Small loops and loops
-//! without expensive pointwise math keep their original schedule.
+//! Separate an ordered sum from independent rendering so vectorizing backends
+//! can emit SIMD math (SLEEF/inline) before summing in exact program order.
+//! Reuses an already-materialized array when present, or allocates a small
+//! stack scratch array (`<= MAX_SCRATCH_ITERATIONS`) when the loop performs
+//! expensive transcendental math.
 use std::collections::HashSet;
 
 use crate::local_references::collect_direct_local_reads;
@@ -11,8 +13,11 @@ use super::PassStats;
 // Below this size the extra traversal can outweigh vector math, especially
 // after unrolling. This is a profitability threshold, not a legality rule.
 const MIN_ITERATIONS: i32 = 32;
+// Upper bound on stack-allocated scratch arrays for non-materialized ordered
+// sums (256 f32 = 1 KiB, well within L1 cache).
+const MAX_SCRATCH_ITERATIONS: i32 = 256;
 
-pub(super) fn is_applicable(program: &Program) -> bool {
+pub(super) fn is_applicable(program: &Program, allow_scratch: bool) -> bool {
     for function in &program.functions {
         let mut pending = vec![&function.body];
         while let Some(block) = pending.pop() {
@@ -20,7 +25,15 @@ pub(super) fn is_applicable(program: &Program) -> bool {
                 match &statement.kind {
                     StatementKind::Loop { body } => {
                         let previous = index.checked_sub(1).map(|i| &block.statements[i]);
-                        if plan(&program.types, &function.locals, previous, body).is_some() {
+                        if plan(
+                            &program.types,
+                            &function.locals,
+                            previous,
+                            body,
+                            allow_scratch,
+                        )
+                        .is_some()
+                        {
                             return true;
                         }
                         pending.push(body);
@@ -40,18 +53,33 @@ pub(super) fn is_applicable(program: &Program) -> bool {
     false
 }
 
-pub(super) fn distribute(program: &mut Program, stats: &mut PassStats) {
+pub(super) fn distribute(program: &mut Program, allow_scratch: bool, stats: &mut PassStats) {
+    let types = &mut program.types;
     for function in &mut program.functions {
+        let mut init_stmts = Vec::new();
         visit(
-            &program.types,
+            types,
             &mut function.locals,
             &mut function.body,
+            &mut init_stmts,
+            allow_scratch,
             stats,
         );
+        if !init_stmts.is_empty() {
+            init_stmts.append(&mut function.body.statements);
+            function.body.statements = init_stmts;
+        }
     }
 }
 
-fn visit(types: &[Type], locals: &mut Vec<Local>, block: &mut Block, stats: &mut PassStats) {
+fn visit(
+    types: &mut Vec<Type>,
+    locals: &mut Vec<Local>,
+    block: &mut Block,
+    init_stmts: &mut Vec<Statement>,
+    allow_scratch: bool,
+    stats: &mut PassStats,
+) {
     let mut output = Vec::with_capacity(block.statements.len());
     for mut statement in std::mem::take(&mut block.statements) {
         match &mut statement.kind {
@@ -60,12 +88,19 @@ fn visit(types: &[Type], locals: &mut Vec<Local>, block: &mut Block, stats: &mut
                 else_block,
                 ..
             } => {
-                visit(types, locals, then_block, stats);
-                visit(types, locals, else_block, stats);
+                visit(types, locals, then_block, init_stmts, allow_scratch, stats);
+                visit(types, locals, else_block, init_stmts, allow_scratch, stats);
             }
             StatementKind::Loop { body } => {
-                visit(types, locals, body, stats);
-                if let Some(reduction) = split(types, locals, output.last(), body) {
+                visit(types, locals, body, init_stmts, allow_scratch, stats);
+                if let Some(reduction) = split(
+                    types,
+                    locals,
+                    output.last(),
+                    body,
+                    init_stmts,
+                    allow_scratch,
+                ) {
                     output.push(statement);
                     output.extend(reduction);
                     stats.distributed_loops += 1;
@@ -97,6 +132,7 @@ fn assignment(statement: &Statement) -> Option<(LocalId, &Rvalue)> {
 struct FixedLoop {
     induction: LocalId,
     index: LocalId,
+    limit: i32,
 }
 
 /// Distribution currently uses the nonempty form with a separate index copy.
@@ -120,12 +156,28 @@ fn fixed_loop(previous: &Statement, body: &Block) -> Option<FixedLoop> {
     {
         return None;
     }
-    Some(FixedLoop { induction, index })
+    Some(FixedLoop {
+        induction,
+        index,
+        limit,
+    })
+}
+
+enum TermStorage {
+    /// Already stored to `statements[reduction_at - 1]`'s destination array.
+    Materialized,
+    /// Needs a fresh stack-allocated `[T; limit]` scratch local array.
+    Scratch {
+        limit: u32,
+        index: LocalId,
+        term: Value,
+    },
 }
 
 struct Distribution {
     reduction_at: usize,
     ty: TypeId,
+    storage: TermStorage,
 }
 
 fn plan(
@@ -133,6 +185,7 @@ fn plan(
     locals: &[Local],
     previous: Option<&Statement>,
     body: &Block,
+    allow_scratch: bool,
 ) -> Option<Distribution> {
     if locals.len() >= MAX_FUNCTION_LOCAL_COUNT {
         return None;
@@ -170,18 +223,27 @@ fn plan(
     ) {
         return None;
     }
-    // Reuse the value the program already stores. A fresh temporary array
-    // would change memory use, failure behavior, and the profitability model.
-    let StatementKind::Assign {
-        destination: materialized,
-        value: Rvalue::Use(stored),
-    } = &statements[reduction_at - 1].kind
-    else {
-        return None;
+    let storage = match &statements[reduction_at - 1].kind {
+        StatementKind::Assign {
+            destination: materialized,
+            value: Rvalue::Use(stored),
+        } if stored == term && indexed_object(materialized, loop_.index) => {
+            TermStorage::Materialized
+        }
+        _ => {
+            if !allow_scratch
+                || loop_.limit > MAX_SCRATCH_ITERATIONS
+                || locals.len() + 3 > MAX_FUNCTION_LOCAL_COUNT
+            {
+                return None;
+            }
+            TermStorage::Scratch {
+                limit: loop_.limit as u32,
+                index: loop_.index,
+                term: *term,
+            }
+        }
     };
-    if stored != term || !indexed_object(materialized, loop_.index) {
-        return None;
-    }
     let map = &statements[1..reduction_at];
     let mut written = HashSet::new();
     collect_writes(map, &mut written);
@@ -201,25 +263,132 @@ fn plan(
     if !independent_map(&context, map, &mut defined, &mut expensive) || !expensive {
         return None;
     }
-    Some(Distribution { reduction_at, ty })
+    if let Value::Local(term_local) = term {
+        if forbidden.contains(term_local)
+            || (written.contains(term_local) && !defined.contains(term_local))
+        {
+            return None;
+        }
+    }
+    Some(Distribution {
+        reduction_at,
+        ty,
+        storage,
+    })
+}
+
+fn intern_type(types: &mut Vec<Type>, candidate: Type) -> TypeId {
+    if let Some(index) = types.iter().position(|t| *t == candidate) {
+        return TypeId::new(index as u32);
+    }
+    let id = TypeId::new(types.len() as u32);
+    types.push(candidate);
+    id
 }
 
 fn split(
-    types: &[Type],
+    types: &mut Vec<Type>,
     locals: &mut Vec<Local>,
     previous: Option<&Statement>,
     body: &mut Block,
+    init_stmts: &mut Vec<Statement>,
+    allow_scratch: bool,
 ) -> Option<Vec<Statement>> {
-    let Distribution { reduction_at, ty } = plan(types, locals, previous, body)?;
+    let Distribution {
+        reduction_at,
+        ty,
+        storage,
+    } = plan(types, locals, previous, body, allow_scratch)?;
     let previous = previous?;
-    let statements = &body.statements;
-    let StatementKind::Assign {
-        destination: materialized,
-        ..
-    } = &statements[reduction_at - 1].kind
-    else {
-        unreachable!("planned materialized reduction term")
+    let materialized = match storage {
+        TermStorage::Materialized => {
+            let StatementKind::Assign { destination, .. } = &body.statements[reduction_at - 1].kind
+            else {
+                unreachable!("planned materialized reduction term")
+            };
+            destination.clone()
+        }
+        TermStorage::Scratch { limit, index, term } => {
+            let Type::Scalar(scalar) = types[ty.index()] else {
+                return None;
+            };
+            let array_ty = intern_type(
+                types,
+                Type::Array {
+                    element: ty,
+                    len: limit,
+                },
+            );
+            let slice_ty = intern_type(
+                types,
+                Type::Slice {
+                    element: scalar,
+                    access: AccessMode::ReadWrite,
+                },
+            );
+            let scratch = LocalId::new(locals.len() as u32);
+            locals.push(Local {
+                name: Some("$distributed.scratch".into()),
+                ty: array_ty,
+                integer_range: None,
+            });
+            let init_slice = LocalId::new(locals.len() as u32);
+            locals.push(Local {
+                name: Some("$distributed.scratch.init".into()),
+                ty: slice_ty,
+                integer_range: None,
+            });
+            let zero = match scalar {
+                ScalarType::F32 => ScalarValue::F32(0.0),
+                ScalarType::F64 => ScalarValue::F64(0.0),
+                _ => return None,
+            };
+            let source = body.statements[reduction_at].source;
+            init_stmts.push(Statement {
+                source,
+                kind: StatementKind::Assign {
+                    destination: Place::local(init_slice),
+                    value: Rvalue::MakeSlice {
+                        source: SliceSource::Place(Place::local(scratch)),
+                        start: Value::Constant(ScalarValue::I32(0)),
+                        len: Value::Constant(ScalarValue::I32(limit as i32)),
+                        bounds: BoundsMode::Unchecked,
+                        access: AccessMode::ReadWrite,
+                    },
+                },
+            });
+            init_stmts.push(Statement {
+                source,
+                kind: StatementKind::SliceFill {
+                    destination: Value::Local(init_slice),
+                    value: Value::Constant(zero),
+                },
+            });
+            let place = Place {
+                base: PlaceBase::Local(scratch),
+                projections: vec![Projection::Index {
+                    index: Value::Local(index),
+                    bounds: BoundsMode::Unchecked,
+                }],
+            };
+            body.statements.insert(
+                reduction_at,
+                Statement {
+                    source,
+                    kind: StatementKind::Assign {
+                        destination: place.clone(),
+                        value: Rvalue::Use(term),
+                    },
+                },
+            );
+            place
+        }
     };
+    let reduction_at = match storage {
+        TermStorage::Materialized => reduction_at,
+        TermStorage::Scratch { .. } => reduction_at + 1,
+    };
+    let statements = &body.statements;
     let loaded = LocalId::new(locals.len() as u32);
     locals.push(Local {
         name: Some("$distributed.term".into()),
@@ -232,7 +401,7 @@ fn split(
             source: statements[reduction_at].source,
             kind: StatementKind::Assign {
                 destination: Place::local(loaded),
-                value: Rvalue::Load(materialized.clone()),
+                value: Rvalue::Load(materialized),
             },
         },
     ];

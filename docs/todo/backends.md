@@ -145,6 +145,11 @@ resolved after application optimization. Further candidates, in priority order:
   [MIR intrinsic surface](../../crates/onda_mir/src/ir.rs). Adding them requires a language/MIR
   decision and scalar/Binaryen behavior as well as native vector mappings. Do not silently replace
   existing compound expressions when rounding, overflow, underflow, or domain behavior differs.
+- Enable the bundled `advsimd` SLEEF bitcode kernels on Windows ARM64 (`aarch64-pc-windows-msvc`).
+  [`vector_math::Library::for_target`](../../crates/onda_codegen_llvm/src/orc_backend/mir_native/vector_math.rs)
+  currently limits `windows-msvc` to `x86_64-` to match the CI-tested native matrix; relax that
+  guard once `aarch64-pc-windows-msvc` cross-compilation and execution coverage verifies `advsimd`
+  lowering, private `fastcc` calls, and MSVC scalar `libm` tails against the MPFR reference suite.
 - Preserve direct LLVM lowering for `sqrt`, `abs`, rounding, min/max, and FMA unless a measured
   target-specific gap warrants a library helper; these already use
   [LLVM intrinsics](../../crates/onda_codegen_llvm/src/orc_backend/mir_native/function_emitter.rs).

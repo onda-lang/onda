@@ -99,10 +99,57 @@ impl SourceDebug {
         }
     }
 
+    pub(super) unsafe fn scope(&self, function: usize) -> LLVMMetadataRef {
+        self.scopes[function]
+    }
+
+    pub(super) unsafe fn attach_helper_subprogram(
+        &self,
+        function: &onda_mir::Function,
+        llvm_function: LLVMValueRef,
+        name: &str,
+    ) -> LLVMMetadataRef {
+        let file = function
+            .source
+            .file
+            .and_then(|id| self.files.get(id.index()))
+            .copied()
+            .unwrap_or(self.fallback);
+        let ty =
+            LLVMDIBuilderCreateSubroutineType(self.builder, file, null_mut(), 0, LLVMDIFlagZero);
+        let scope = LLVMDIBuilderCreateFunction(
+            self.builder,
+            file,
+            name.as_ptr().cast(),
+            name.len(),
+            c"".as_ptr(),
+            0,
+            file,
+            function.source.line,
+            ty,
+            1,
+            1,
+            function.source.line,
+            LLVMDIFlagZero,
+            1,
+        );
+        LLVMSetSubprogram(llvm_function, scope);
+        scope
+    }
+
     pub(super) unsafe fn location(
         &self,
         context: LLVMContextRef,
         function: usize,
+        source: onda_mir::SourceSpan,
+    ) -> LLVMMetadataRef {
+        self.location_in_scope(context, self.scopes[function], source)
+    }
+
+    pub(super) unsafe fn location_in_scope(
+        &self,
+        context: LLVMContextRef,
+        subprogram: LLVMMetadataRef,
         source: onda_mir::SourceSpan,
     ) -> LLVMMetadataRef {
         let file = source
@@ -110,8 +157,7 @@ impl SourceDebug {
             .and_then(|id| self.files.get(id.index()))
             .copied()
             .unwrap_or(self.fallback);
-        let scope =
-            LLVMDIBuilderCreateLexicalBlockFile(self.builder, self.scopes[function], file, 0);
+        let scope = LLVMDIBuilderCreateLexicalBlockFile(self.builder, subprogram, file, 0);
         LLVMDIBuilderCreateDebugLocation(context, source.line, source.column, scope, null_mut())
     }
 }

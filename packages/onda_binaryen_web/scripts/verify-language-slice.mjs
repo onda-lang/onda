@@ -1,7 +1,7 @@
 import { PayloadPlan, writeEventInput } from "@onda-lang/processor-abi";
 import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -287,6 +287,105 @@ try {
   arrayProcessor.setParam("gains[0]", NaN);
   dispatchEvent(arrayProcessor, arrayArtifact, "capture", {});
   assert.deepEqual(renderArray(4), [0, 0, 0, 0]);
+
+  // Regression: `round(0.49999999999999994)` must bound to 0 (not 1), so casting
+  // `round(x) * 2.0 - 2147483649.5` to `i32` stays saturating instead of trapping.
+  const roundCastSource = join(temporary, "round-cast-edge.onda");
+  writeFileSync(
+    roundCastSource,
+    [
+      "outs 1",
+      "sample:",
+      "  x: f64 = 0.49999999999999994",
+      "  r: f64 = round(x)",
+      "  y: f64 = r * f64(2.0) - f64(2147483649.5)",
+      "  out1 = f32(i32(y) & 1)",
+      "",
+    ].join("\n"),
+  );
+  const roundCastMirPath = join(temporary, "round-cast-edge.mir.msgpack");
+  execFileSync(
+    ondaCli,
+    [
+      "compile",
+      roundCastSource,
+      "--emit",
+      "mir-messagepack",
+      "--output",
+      roundCastMirPath,
+      "--block-size",
+      "4",
+    ],
+    { cwd: repoDir, stdio: "inherit" },
+  );
+  const roundCastArtifact = compileMir(readFileSync(roundCastMirPath));
+  const roundCastProcessor = new WorkletProcessor({
+    processorOptions: {
+      wasmBytes: roundCastArtifact.wasm,
+      metadata: roundCastArtifact.metadata,
+      initialize: true,
+    },
+  });
+  const roundCastOut = new Float32Array(4);
+  roundCastProcessor.process([], [[roundCastOut]]);
+  assert.deepEqual([...roundCastOut], [0, 0, 0, 0]);
+
+  // Regression: float-to-int cast boundaries via MIR `exact_int` proofs must match
+  // saturating semantics without trapping for `f32` exact/overflow limits, `±Inf`
+  // fractional parts (`Inf - floor(Inf) = NaN -> 0`), and `NaN` through `sin`/clamps.
+  const castBoundarySource = join(temporary, "cast-boundary-matrix.onda");
+  writeFileSync(
+    castBoundarySource,
+    [
+      "outs 4",
+      "params:",
+      "  x: f32 = 0.0",
+      "sample:",
+      "  a: f32 = 2147483520.0",
+      "  b: f32 = 2147483648.0",
+      "  frac: f32 = x - floor(x)",
+      "  s: f32 = sin(x)",
+      "  c: f32 = clamp(x, 0.0, 10.0)",
+      "  out1 = f32(i32(a) - 2147483519)",
+      "  out2 = f32(i32(b) - 2147483646)",
+      "  out3 = f32(i32(frac) + i32(s))",
+      "  out4 = f32(i32(c))",
+      "",
+    ].join("\n"),
+  );
+  const castBoundaryMirPath = join(temporary, "cast-boundary-matrix.mir.msgpack");
+  execFileSync(
+    ondaCli,
+    [
+      "compile",
+      castBoundarySource,
+      "--emit",
+      "mir-messagepack",
+      "--output",
+      castBoundaryMirPath,
+      "--block-size",
+      "4",
+    ],
+    { cwd: repoDir, stdio: "inherit" },
+  );
+  const castBoundaryArtifact = compileMir(readFileSync(castBoundaryMirPath));
+  const castBoundaryProcessor = new WorkletProcessor({
+    processorOptions: {
+      wasmBytes: castBoundaryArtifact.wasm,
+      metadata: castBoundaryArtifact.metadata,
+      initialize: true,
+    },
+  });
+  const runCastMatrix = (paramVal) => {
+    castBoundaryProcessor.setParam("x", paramVal);
+    const outs = [0, 1, 2, 3].map(() => new Float32Array(4));
+    castBoundaryProcessor.process([], [outs]);
+    return outs.map((ch) => ch[0]);
+  };
+  assert.deepEqual(runCastMatrix(3.75), [1, 1, 0, 3]);
+  assert.deepEqual(runCastMatrix(Infinity), [1, 1, 0, 10]);
+  assert.deepEqual(runCastMatrix(-Infinity), [1, 1, 0, 0]);
+  assert.deepEqual(runCastMatrix(NaN), [1, 1, 0, 0]);
 
   process.stdout.write(
     `Verified Onda -> MIR -> Binaryen -> Wasm -> AudioWorklet: tuples/events/control ${artifact.wasm.byteLength} bytes; buffers ${bufferArtifact.wasm.byteLength} bytes; slices ${sliceArtifact.wasm.byteLength} bytes; samples ${samples.join(", ")}; buffer samples ${[...bufferOutput].join(", ")}; slice samples ${[...sliceOutput].join(", ")}\n`,

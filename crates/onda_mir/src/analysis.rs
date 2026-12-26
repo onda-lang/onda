@@ -5,7 +5,12 @@
 //! calls without reverse-engineering pointer provenance from lowered code.
 
 use crate::call_graph::CallGraph;
+mod float_bounds;
 mod resource_aliases;
+use float_bounds::FloatBoundsSummary;
+pub use float_bounds::{
+    cast_fits_exact_int, cast_integer_range, exact_signed_int_bounds, FloatBounds,
+};
 use resource_aliases::{infer_local_resource_aliases, ResourceAliases};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -942,6 +947,7 @@ pub struct FunctionRangeAnalysis {
     parameters: Vec<Option<IntegerRange>>,
     locals: Vec<Option<IntegerRange>>,
     results: Vec<Option<IntegerRange>>,
+    float_locals: Vec<FloatBounds>,
 }
 
 impl FunctionRangeAnalysis {
@@ -955,6 +961,13 @@ impl FunctionRangeAnalysis {
 
     pub fn locals(&self) -> &[Option<IntegerRange>] {
         &self.locals
+    }
+
+    pub fn float_local(&self, local: LocalId) -> FloatBounds {
+        self.float_locals
+            .get(local.index())
+            .copied()
+            .unwrap_or_default()
     }
 
     pub fn result(&self, index: usize) -> Option<IntegerRange> {
@@ -971,6 +984,7 @@ impl FunctionRangeAnalysis {
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ProgramRangeAnalysis {
     functions: Vec<FunctionRangeAnalysis>,
+    state_floats: Vec<FloatBounds>,
     /// Function bodies visited by the dependency worklist.
     pub function_visits: usize,
 }
@@ -978,6 +992,15 @@ pub struct ProgramRangeAnalysis {
 impl ProgramRangeAnalysis {
     pub fn function(&self, function: FunctionId) -> Option<&FunctionRangeAnalysis> {
         self.functions.get(function.index())
+    }
+
+    /// Conservative floating-point bounds for a read-only `init:`-initialized
+    /// scalar state slot (default unbounded for mutable or pinned slots).
+    pub fn state_float(&self, state: crate::StateId) -> FloatBounds {
+        self.state_floats
+            .get(state.index())
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -999,6 +1022,7 @@ pub fn analyze_integer_ranges(program: &Program, function: FunctionId) -> Functi
             parameters: Vec::new(),
             locals: Vec::new(),
             results: Vec::new(),
+            float_locals: Vec::new(),
         })
 }
 
@@ -1063,6 +1087,24 @@ pub fn analyze_program_integer_ranges_with_effects(
                 .collect::<Vec<_>>()
         })
         .collect();
+    let readonly_init_states = collect_readonly_init_float_states(program);
+    let mut init_reachable = vec![false; program.functions.len()];
+    let mut init_stack = Vec::new();
+    for (fn_idx, func) in program.functions.iter().enumerate() {
+        if matches!(func.kind, crate::FunctionKind::Init) {
+            init_reachable[fn_idx] = true;
+            init_stack.push(fn_idx);
+        }
+    }
+    while let Some(fn_idx) = init_stack.pop() {
+        for &callee in &graph.callees[fn_idx] {
+            if !init_reachable[callee] {
+                init_reachable[callee] = true;
+                init_stack.push(callee);
+            }
+        }
+    }
+    let mut state_floats = vec![FloatBounds::default(); program.state.len()];
     let mut function_visits = 0;
     while let Some(index) = pending.pop() {
         function_visits += 1;
@@ -1089,6 +1131,13 @@ pub fn analyze_program_integer_ranges_with_effects(
             }
         }
         let mut outgoing = HashMap::new();
+        let is_init = matches!(program.functions[index].kind, crate::FunctionKind::Init);
+        let mut init_state_summary = is_init.then(|| {
+            (
+                vec![FloatBoundsSummary::default(); program.state.len()],
+                vec![false; program.state.len()],
+            )
+        });
         let analysis = analyze_function_integer_ranges(
             &RangeAnalysisContext {
                 program,
@@ -1098,9 +1147,44 @@ pub fn analyze_program_integer_ranges_with_effects(
                 effects,
                 reference_origins: &reference_origins[index],
                 slice_lengths: &slice_lengths[index],
+                state_floats: if init_reachable[index] {
+                    &[]
+                } else {
+                    &state_floats
+                },
+                readonly_init_states: &readonly_init_states,
             },
             &mut outgoing,
+            init_state_summary.as_mut(),
         );
+        if let Some((summaries, unconditional)) = init_state_summary {
+            let mut states_changed = false;
+            for (slot, summary) in summaries.into_iter().enumerate() {
+                if !readonly_init_states[slot] {
+                    continue;
+                }
+                let next = if summary.seen {
+                    if unconditional[slot] {
+                        summary.bounds
+                    } else {
+                        summary.bounds.join(FloatBounds::constant(0.0))
+                    }
+                } else {
+                    FloatBounds::constant(0.0)
+                };
+                if state_floats[slot] != next {
+                    state_floats[slot] = next;
+                    states_changed = true;
+                }
+            }
+            if states_changed {
+                for (fn_idx, &reachable) in init_reachable.iter().enumerate() {
+                    if !reachable {
+                        pending.push(fn_idx);
+                    }
+                }
+            }
+        }
         if analysis.results != results[index] {
             results[index] = analysis.results.clone();
             for &caller in &graph.callers[index] {
@@ -1125,6 +1209,7 @@ pub fn analyze_program_integer_ranges_with_effects(
             .into_iter()
             .map(|analysis| analysis.expect("all functions visited"))
             .collect(),
+        state_floats,
         function_visits,
     }
 }
@@ -1132,6 +1217,7 @@ pub fn analyze_program_integer_ranges_with_effects(
 fn analyze_function_integer_ranges(
     context: &RangeAnalysisContext<'_>,
     observations: &mut HashMap<usize, Vec<RangeSummary>>,
+    init_state_summary: Option<&mut (Vec<FloatBoundsSummary>, Vec<bool>)>,
 ) -> FunctionRangeAnalysis {
     let function = context.function;
     let mut environment = function
@@ -1146,14 +1232,28 @@ fn analyze_function_integer_ranges(
             range: *range,
         })
         .collect::<Vec<_>>();
+    let mut float_environment = vec![FloatBounds::default(); function.locals.len()];
+    let mut float_rounding: Vec<Option<(crate::Intrinsic, Value)>> =
+        vec![None; function.locals.len()];
+    let mut float_summary = vec![FloatBoundsSummary::default(); function.locals.len()];
     let mut result_summary = vec![RangeSummary::default(); function.results.len()];
     {
         let mut summaries = RangeAnalysisSummaries {
             locals: &mut summary,
+            float_locals: &mut float_summary,
             results: &mut result_summary,
             observations,
+            init_state_floats: init_state_summary,
         };
-        analyze_range_block(context, &function.body, &mut environment, &mut summaries);
+        let _ = analyze_range_block(
+            context,
+            &function.body,
+            &mut environment,
+            &mut float_environment,
+            &mut float_rounding,
+            &mut summaries,
+            false,
+        );
     }
     FunctionRangeAnalysis {
         parameters: context.parameters.to_vec(),
@@ -1161,6 +1261,10 @@ fn analyze_function_integer_ranges(
         results: result_summary
             .into_iter()
             .map(|summary| summary.range)
+            .collect(),
+        float_locals: float_summary
+            .into_iter()
+            .map(|summary| summary.bounds)
             .collect(),
     }
 }
@@ -1173,12 +1277,16 @@ struct RangeAnalysisContext<'a> {
     effects: &'a EffectAnalysis,
     reference_origins: &'a [ReferenceOrigins],
     slice_lengths: &'a crate::slice_lengths::FunctionSliceLengths,
+    state_floats: &'a [FloatBounds],
+    readonly_init_states: &'a [bool],
 }
 
 struct RangeAnalysisSummaries<'a> {
     locals: &'a mut [RangeSummary],
+    float_locals: &'a mut [FloatBoundsSummary],
     results: &'a mut [RangeSummary],
     observations: &'a mut HashMap<usize, Vec<RangeSummary>>,
+    init_state_floats: Option<&'a mut (Vec<FloatBoundsSummary>, Vec<bool>)>,
 }
 
 /// Ordinary MIR storage a local slice descriptor may reference. An empty,
@@ -1597,8 +1705,13 @@ fn analyze_range_block(
     context: &RangeAnalysisContext<'_>,
     block: &Block,
     environment: &mut [Option<IntegerRange>],
+    float_environment: &mut [FloatBounds],
+    float_rounding: &mut [Option<(crate::Intrinsic, Value)>],
     summaries: &mut RangeAnalysisSummaries<'_>,
-) {
+    in_branch_or_loop: bool,
+) -> bool {
+    let mut saw_early_exit = false;
+    let mut may_return = false;
     for statement in &block.statements {
         match &statement.kind {
             StatementKind::Assign { destination, value }
@@ -1616,11 +1729,82 @@ fn analyze_range_block(
                             i64::from(context.slice_lengths.upper_bound(*slice)),
                         )
                     } else {
-                        range_of_rvalue(context.program, value, context.parameters, environment)
+                        range_of_rvalue(
+                            context.program,
+                            context.function,
+                            value,
+                            context.parameters,
+                            environment,
+                            float_environment,
+                        )
                     }
                 });
+                let fbounds = float_bounds::bounds_of_rvalue(
+                    context.program,
+                    context.function,
+                    value,
+                    context.parameters,
+                    environment,
+                    float_environment,
+                    context.state_floats,
+                    float_rounding,
+                );
+                let next_rounding = match value {
+                    Rvalue::Intrinsic { intrinsic, args }
+                        if matches!(
+                            intrinsic,
+                            crate::Intrinsic::Floor
+                                | crate::Intrinsic::Ceil
+                                | crate::Intrinsic::Trunc
+                                | crate::Intrinsic::Round
+                        ) && args.len() == 1
+                            && args[0] != Value::Local(local) =>
+                    {
+                        Some((*intrinsic, args[0]))
+                    }
+                    Rvalue::Use(Value::Local(src)) if *src != local => {
+                        float_rounding[src.index()].filter(|&(_, orig)| orig != Value::Local(local))
+                    }
+                    _ => None,
+                };
+                invalidate_rounding_for_local(float_rounding, local);
+                float_rounding[local.index()] = next_rounding;
                 environment[local.index()] = range;
                 record_range(&mut summaries.locals[local.index()], range);
+                float_environment[local.index()] = fbounds;
+                summaries.float_locals[local.index()].record(fbounds);
+            }
+            StatementKind::Assign { destination, value }
+                if destination.projections.is_empty()
+                    && matches!(destination.base, PlaceBase::State(_)) =>
+            {
+                if let PlaceBase::State(state) = destination.base {
+                    if context
+                        .readonly_init_states
+                        .get(state.index())
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        if let Some((state_summaries, unconditional)) =
+                            summaries.init_state_floats.as_deref_mut()
+                        {
+                            let fbounds = float_bounds::bounds_of_rvalue(
+                                context.program,
+                                context.function,
+                                value,
+                                context.parameters,
+                                environment,
+                                float_environment,
+                                context.state_floats,
+                                float_rounding,
+                            );
+                            state_summaries[state.index()].record(fbounds);
+                            if !in_branch_or_loop && !saw_early_exit {
+                                unconditional[state.index()] = true;
+                            }
+                        }
+                    }
+                }
             }
             StatementKind::Call {
                 results,
@@ -1682,7 +1866,10 @@ fn analyze_range_block(
                     context.function,
                     &write_origins,
                     environment,
+                    float_environment,
+                    float_rounding,
                     summaries.locals,
+                    summaries.float_locals,
                 );
                 for (result_index, result) in results.iter().enumerate() {
                     let range = declared_local_range(context.function, *result).or_else(|| {
@@ -1695,6 +1882,9 @@ fn analyze_range_block(
                     });
                     environment[result.index()] = range;
                     record_range(&mut summaries.locals[result.index()], range);
+                    float_environment[result.index()] = FloatBounds::default();
+                    invalidate_rounding_for_local(float_rounding, *result);
+                    summaries.float_locals[result.index()].record(FloatBounds::default());
                 }
             }
             statement @ (StatementKind::SliceStore { .. }
@@ -1705,7 +1895,10 @@ fn analyze_range_block(
                     context.function,
                     &origins,
                     environment,
+                    float_environment,
+                    float_rounding,
                     summaries.locals,
+                    summaries.float_locals,
                 );
             }
             StatementKind::If {
@@ -1715,35 +1908,92 @@ fn analyze_range_block(
             } => {
                 let mutated = range_mutations(&[then_block, else_block], context);
                 let incoming = selected_ranges(environment, &mutated);
-                analyze_range_block(context, then_block, environment, summaries);
+                let incoming_floats = selected_float_bounds(float_environment, &mutated);
+                let incoming_rounding = float_rounding.to_vec();
+                let then_returns = analyze_range_block(
+                    context,
+                    then_block,
+                    environment,
+                    float_environment,
+                    float_rounding,
+                    summaries,
+                    true,
+                );
                 let then_ranges = selected_ranges(environment, &mutated);
+                let then_floats = selected_float_bounds(float_environment, &mutated);
                 restore_ranges(environment, &mutated, &incoming);
-                analyze_range_block(context, else_block, environment, summaries);
+                restore_float_bounds(float_environment, &mutated, &incoming_floats);
+                float_rounding.copy_from_slice(&incoming_rounding);
+                let else_returns = analyze_range_block(
+                    context,
+                    else_block,
+                    environment,
+                    float_environment,
+                    float_rounding,
+                    summaries,
+                    true,
+                );
+                if then_returns || else_returns {
+                    saw_early_exit = true;
+                    may_return = true;
+                }
                 join_selected_ranges(environment, &mutated, &then_ranges);
+                join_selected_float_bounds(float_environment, &mutated, &then_floats);
+                float_rounding.copy_from_slice(&incoming_rounding);
+                for &local in &mutated {
+                    invalidate_rounding_for_local(float_rounding, local);
+                }
             }
             StatementKind::Loop { body } => {
                 let mutated = range_mutations(&[body], context);
                 restore_declared_ranges(context.function, environment, &mutated);
-                analyze_range_block(context, body, environment, summaries);
+                clear_float_bounds(float_environment, &mutated);
+                for &local in &mutated {
+                    invalidate_rounding_for_local(float_rounding, local);
+                }
+                if analyze_range_block(
+                    context,
+                    body,
+                    environment,
+                    float_environment,
+                    float_rounding,
+                    summaries,
+                    true,
+                ) {
+                    saw_early_exit = true;
+                    may_return = true;
+                }
                 restore_declared_ranges(context.function, environment, &mutated);
+                clear_float_bounds(float_environment, &mutated);
+                for &local in &mutated {
+                    invalidate_rounding_for_local(float_rounding, local);
+                }
             }
             StatementKind::Return { values } => {
+                saw_early_exit = true;
+                may_return = true;
                 for (index, value) in values.iter().enumerate() {
                     if let Some(result) = summaries.results.get_mut(index) {
                         record_range(result, range_of_value(*value, environment));
                     }
                 }
             }
+            StatementKind::Break | StatementKind::Continue => {
+                saw_early_exit = true;
+            }
             _ => {}
         }
     }
+    may_return
 }
 
 fn range_of_rvalue(
     program: &Program,
+    function: &Function,
     value: &Rvalue,
     parameters: &[Option<IntegerRange>],
     environment: &[Option<IntegerRange>],
+    float_environment: &[FloatBounds],
 ) -> Option<IntegerRange> {
     match value {
         Rvalue::Use(value) => range_of_value(*value, environment),
@@ -1771,18 +2021,29 @@ fn range_of_rvalue(
             }
             range_of_binary(*op, lhs?, rhs?)
         }
-        Rvalue::Cast { value, to } => {
-            let source = range_of_value(*value, environment)?;
-            match (source.scalar, to) {
-                (ScalarType::I32, ScalarType::I64) => {
-                    IntegerRange::new(*to, source.min, source.max)
+        Rvalue::Cast { value, to, .. } => {
+            if let Some(source) = range_of_value(*value, environment) {
+                match (source.scalar, to) {
+                    (ScalarType::I32, ScalarType::I64) => {
+                        IntegerRange::new(*to, source.min, source.max)
+                    }
+                    (ScalarType::I64, ScalarType::I32) => {
+                        IntegerRange::new(*to, source.min, source.max)
+                            .or_else(|| IntegerRange::full(*to))
+                    }
+                    (from, to) if from == *to => Some(source),
+                    _ => None,
                 }
-                (ScalarType::I64, ScalarType::I32) => {
-                    IntegerRange::new(*to, source.min, source.max)
-                        .or_else(|| IntegerRange::full(*to))
+            } else if matches!(to, ScalarType::I32 | ScalarType::I64) {
+                let from = value_scalar_type(&program.types, &function.locals, *value)?;
+                if matches!(from, ScalarType::F32 | ScalarType::F64) {
+                    let bounds = float_bounds::bounds_of_value(*value, float_environment);
+                    float_bounds::cast_integer_range(bounds, from, *to)
+                } else {
+                    None
                 }
-                (from, to) if from == *to => Some(source),
-                _ => None,
+            } else {
+                None
             }
         }
         Rvalue::Intrinsic { intrinsic, args }
@@ -2061,16 +2322,169 @@ fn visit_clobbered_locals(
     }
 }
 
+fn selected_float_bounds(
+    float_environment: &[FloatBounds],
+    locals: &[LocalId],
+) -> Vec<FloatBounds> {
+    locals
+        .iter()
+        .map(|local| float_environment[local.index()])
+        .collect()
+}
+
+fn restore_float_bounds(
+    float_environment: &mut [FloatBounds],
+    locals: &[LocalId],
+    bounds: &[FloatBounds],
+) {
+    for (&local, &bound) in locals.iter().zip(bounds) {
+        float_environment[local.index()] = bound;
+    }
+}
+
+fn join_selected_float_bounds(
+    float_environment: &mut [FloatBounds],
+    locals: &[LocalId],
+    lhs: &[FloatBounds],
+) {
+    for (&local, &lhs) in locals.iter().zip(lhs) {
+        float_environment[local.index()] = lhs.join(float_environment[local.index()]);
+    }
+}
+
+fn clear_float_bounds(float_environment: &mut [FloatBounds], locals: &[LocalId]) {
+    for &local in locals {
+        float_environment[local.index()] = FloatBounds::default();
+    }
+}
+
+fn invalidate_rounding_for_local(
+    float_rounding: &mut [Option<(crate::Intrinsic, Value)>],
+    local: LocalId,
+) {
+    float_rounding[local.index()] = None;
+    for entry in float_rounding.iter_mut() {
+        if let Some((_, orig)) = entry {
+            if *orig == Value::Local(local) {
+                *entry = None;
+            }
+        }
+    }
+}
+
+fn collect_readonly_init_float_states(program: &Program) -> Vec<bool> {
+    // Only non-pinned `InstanceScratch` scalar float slots can be bounded by
+    // `init:` alone: `Snapshot` slots may be overlaid with arbitrary caller
+    // floats by `restore_state_snapshot`, and `ControlMirror` slots are written
+    // via `ControlOutputStore`.
+    let mut eligible: Vec<bool> = program
+        .state
+        .iter()
+        .map(|slot| {
+            !slot.pinned
+                && slot.persistence == crate::StatePersistence::InstanceScratch
+                && matches!(
+                    program.types.get(slot.ty.index()),
+                    Some(crate::Type::Scalar(ScalarType::F32 | ScalarType::F64))
+                )
+        })
+        .collect();
+    if !eligible.iter().any(|&v| v) {
+        return eligible;
+    }
+    let mut has_init_fn = false;
+    for function in &program.functions {
+        let is_init = matches!(function.kind, crate::FunctionKind::Init);
+        has_init_fn |= is_init;
+        scan_readonly_state_eligibility(program, &function.body, is_init, &mut eligible);
+    }
+    if !has_init_fn {
+        eligible.fill(false);
+    }
+    eligible
+}
+
+fn scan_readonly_state_eligibility(
+    program: &Program,
+    block: &Block,
+    is_init: bool,
+    eligible: &mut [bool],
+) {
+    for statement in &block.statements {
+        match &statement.kind {
+            StatementKind::Assign { destination, value } => {
+                if let PlaceBase::State(state) = destination.base {
+                    if !is_init || !destination.projections.is_empty() {
+                        eligible[state.index()] = false;
+                    }
+                }
+                match value {
+                    Rvalue::MakeSlice {
+                        source: crate::SliceSource::Place(place),
+                        ..
+                    }
+                    | Rvalue::MakeBuffer {
+                        source:
+                            CallArgument::Place(place) | CallArgument::ArrayWindow { array: place, .. },
+                        ..
+                    } => {
+                        if let PlaceBase::State(state) = place.base {
+                            eligible[state.index()] = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            StatementKind::ControlOutputStore { output, .. } => {
+                if let Some(ctrl) = program.interface.control_outputs.get(output.index()) {
+                    eligible[ctrl.mirror.index()] = false;
+                }
+            }
+            StatementKind::Call { args, .. } => {
+                for arg in args {
+                    match arg {
+                        CallArgument::Place(place)
+                        | CallArgument::ArrayWindow { array: place, .. } => {
+                            if let PlaceBase::State(state) = place.base {
+                                eligible[state.index()] = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            StatementKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                scan_readonly_state_eligibility(program, then_block, is_init, eligible);
+                scan_readonly_state_eligibility(program, else_block, is_init, eligible);
+            }
+            StatementKind::Loop { body } => {
+                scan_readonly_state_eligibility(program, body, is_init, eligible);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn invalidate_reference_ranges(
     function: &Function,
     origins: &ReferenceOrigins,
     environment: &mut [Option<IntegerRange>],
+    float_environment: &mut [FloatBounds],
+    float_rounding: &mut [Option<(crate::Intrinsic, Value)>],
     summaries: &mut [RangeSummary],
+    float_summaries: &mut [FloatBoundsSummary],
 ) {
     visit_clobbered_locals(function, origins, |local| {
         let range = declared_local_range(function, local);
         environment[local.index()] = range;
         record_range(&mut summaries[local.index()], range);
+        float_environment[local.index()] = FloatBounds::default();
+        invalidate_rounding_for_local(float_rounding, local);
+        float_summaries[local.index()].record(FloatBounds::default());
     });
 }
 
@@ -2724,1635 +3138,4 @@ fn value_scalar_type(types: &[Type], locals: &[crate::Local], value: Value) -> O
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        process_function_params, AccessMode, CompileConfig, Function, FunctionAttributes,
-        FunctionKind, InlineHint, Local, ScalarType, SourceSpan, StatePersistence, StateSlot,
-        Statement, Type, TypeId,
-    };
-
-    fn statement(kind: StatementKind) -> Statement {
-        Statement {
-            kind,
-            source: SourceSpan::UNKNOWN,
-        }
-    }
-
-    fn function(name: &str, params: Vec<crate::FunctionParam>, body: Block) -> Function {
-        Function {
-            name: name.to_owned(),
-            kind: FunctionKind::User,
-            attributes: FunctionAttributes {
-                origin: crate::FunctionOrigin::CompilerGenerated,
-                inline: InlineHint::Auto,
-                runtime_context: false,
-            },
-            params,
-            results: Vec::new(),
-            locals: Vec::new(),
-            body,
-            source: SourceSpan::UNKNOWN,
-        }
-    }
-
-    fn range_test_program(types: Vec<Type>, users: Vec<Function>) -> Program {
-        let mut init = function("init", Vec::new(), Block::default());
-        init.kind = FunctionKind::Init;
-        let mut process = function(
-            "process",
-            process_function_params(TypeId::new(0)),
-            Block::default(),
-        );
-        process.kind = FunctionKind::Process;
-        let mut program = Program::new(
-            CompileConfig::new(48_000.0, 64).expect("valid test config"),
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types = types;
-        program.functions = vec![init, process];
-        program.functions.extend(users);
-        program
-    }
-
-    fn test_local(ty: TypeId) -> Local {
-        Local {
-            integer_range: None,
-            name: None,
-            ty,
-        }
-    }
-
-    fn test_parameter(name: &str, ty: TypeId, mode: crate::PassingMode) -> crate::FunctionParam {
-        crate::FunctionParam {
-            integer_range: None,
-            name: name.to_owned(),
-            ty,
-            mode,
-        }
-    }
-
-    #[test]
-    fn effects_follow_reference_arguments_through_calls() {
-        let scalar = TypeId::new(0);
-        let reference = crate::FunctionParam {
-            integer_range: None,
-            name: "value".to_owned(),
-            ty: scalar,
-            mode: crate::PassingMode::ReadWriteReference,
-        };
-        let aggregate_reference = crate::FunctionParam {
-            integer_range: None,
-            name: "values".to_owned(),
-            ty: TypeId::new(1),
-            mode: crate::PassingMode::ReadWriteReference,
-        };
-        let callee = function(
-            "callee",
-            vec![reference, aggregate_reference],
-            Block {
-                statements: vec![statement(StatementKind::Assign {
-                    destination: Place {
-                        base: PlaceBase::Parameter(ParameterId::new(0)),
-                        projections: Vec::new(),
-                    },
-                    value: Rvalue::Use(Value::Constant(crate::ScalarValue::F32(1.0))),
-                })],
-            },
-        );
-        let caller = function(
-            "caller",
-            Vec::new(),
-            Block {
-                statements: vec![statement(StatementKind::Call {
-                    results: Vec::new(),
-                    function: FunctionId::new(2),
-                    args: vec![CallArgument::Place(Place {
-                        base: PlaceBase::State(crate::StateId::new(0)),
-                        projections: Vec::new(),
-                    })],
-                })],
-            },
-        );
-        let init = Function {
-            name: "init".to_owned(),
-            kind: FunctionKind::Init,
-            attributes: FunctionAttributes::default(),
-            params: Vec::new(),
-            results: Vec::new(),
-            locals: Vec::new(),
-            body: Block::default(),
-            source: SourceSpan::UNKNOWN,
-        };
-        let process = Function {
-            name: "process".to_owned(),
-            kind: FunctionKind::Process,
-            attributes: FunctionAttributes::default(),
-            params: process_function_params(scalar),
-            results: Vec::new(),
-            locals: vec![Local {
-                integer_range: None,
-                name: None,
-                ty: scalar,
-            }],
-            body: Block::default(),
-            source: SourceSpan::UNKNOWN,
-        };
-        let mut program = Program::new(
-            CompileConfig {
-                sample_rate: 48_000.0,
-                block_size: 64,
-            },
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types = vec![
-            Type::Scalar(ScalarType::F32),
-            Type::Array {
-                element: scalar,
-                len: 4,
-            },
-        ];
-        program.state.push(StateSlot {
-            integer_range: None,
-            name: "value".to_owned(),
-            ty: scalar,
-            persistence: StatePersistence::Snapshot,
-            authored: true,
-            pinned: false,
-        });
-        program.functions = vec![init, process, callee, caller];
-
-        let analysis = analyze_effects(&program);
-        let callee = analysis.function(FunctionId::new(2));
-        assert!(callee.parameters[0].writes);
-        assert!(callee.parameters[1].reads);
-        assert!(callee.parameters[1].writes);
-        assert!(callee.writes.contains(MemoryRegionSet::ARGUMENTS));
-        let caller = analysis.function(FunctionId::new(3));
-        assert!(caller.writes.contains(MemoryRegionSet::STATE));
-        assert!(!caller.writes.contains(MemoryRegionSet::ARGUMENTS));
-    }
-
-    #[test]
-    fn buffer_writes_follow_entry_points_calls_and_slice_aliases() {
-        let i32_ty = TypeId::new(1);
-        let buffer_ty = TypeId::new(2);
-        let slice_ty = TypeId::new(3);
-
-        let mut init = function("init", Vec::new(), Block::default());
-        init.kind = FunctionKind::Init;
-
-        let mut process = function(
-            "process",
-            process_function_params(i32_ty),
-            Block {
-                statements: vec![
-                    statement(StatementKind::Assign {
-                        destination: Place::local(LocalId::new(0)),
-                        value: Rvalue::MakeSlice {
-                            source: SliceSource::Buffer {
-                                buffer: crate::BufferRef::Direct(BufferId::new(1)),
-                                channel: None,
-                            },
-                            start: Value::Constant(ScalarValue::I32(0)),
-                            len: Value::Constant(ScalarValue::I32(1)),
-                            bounds: BoundsMode::Clamp,
-                            access: AccessMode::ReadWrite,
-                        },
-                    }),
-                    statement(StatementKind::Call {
-                        results: Vec::new(),
-                        function: FunctionId::new(2),
-                        args: vec![CallArgument::Buffer(crate::BufferRef::Direct(
-                            BufferId::new(0),
-                        ))],
-                    }),
-                    statement(StatementKind::Call {
-                        results: Vec::new(),
-                        function: FunctionId::new(3),
-                        args: vec![CallArgument::Value(Value::Local(LocalId::new(0)))],
-                    }),
-                ],
-            },
-        );
-        process.kind = FunctionKind::Process;
-        process.locals.push(Local {
-            integer_range: None,
-            name: Some("buffer_slice".to_owned()),
-            ty: slice_ty,
-        });
-
-        let write_buffer = function(
-            "write_buffer",
-            vec![crate::FunctionParam {
-                integer_range: None,
-                name: "buffer".to_owned(),
-                ty: buffer_ty,
-                mode: crate::PassingMode::ReadWriteReference,
-            }],
-            Block {
-                statements: vec![statement(StatementKind::BufferParamStore {
-                    parameter: crate::BufferParamRef::Direct(ParameterId::new(0)),
-                    channel: None,
-                    index: Value::Constant(ScalarValue::I32(0)),
-                    value: Value::Constant(ScalarValue::F32(1.0)),
-                    bounds: BoundsMode::Clamp,
-                })],
-            },
-        );
-
-        let mut write_slice = function(
-            "write_slice",
-            vec![crate::FunctionParam {
-                integer_range: None,
-                name: "slice".to_owned(),
-                ty: slice_ty,
-                mode: crate::PassingMode::Value,
-            }],
-            Block {
-                statements: vec![
-                    statement(StatementKind::Assign {
-                        destination: Place::local(LocalId::new(0)),
-                        value: Rvalue::Load(Place {
-                            base: PlaceBase::Parameter(ParameterId::new(0)),
-                            projections: Vec::new(),
-                        }),
-                    }),
-                    statement(StatementKind::SliceStore {
-                        slice: Value::Local(LocalId::new(0)),
-                        index: Value::Constant(ScalarValue::I32(0)),
-                        value: Value::Constant(ScalarValue::F32(0.5)),
-                        bounds: BoundsMode::Clamp,
-                    }),
-                ],
-            },
-        );
-        write_slice.locals.push(Local {
-            integer_range: None,
-            name: Some("slice_alias".to_owned()),
-            ty: slice_ty,
-        });
-
-        let unreachable_write = function(
-            "unreachable_write",
-            Vec::new(),
-            Block {
-                statements: vec![statement(StatementKind::BufferStore {
-                    buffer: crate::BufferRef::Direct(BufferId::new(2)),
-                    channel: None,
-                    index: Value::Constant(ScalarValue::I32(0)),
-                    value: Value::Constant(ScalarValue::F32(1.0)),
-                    bounds: BoundsMode::Clamp,
-                })],
-            },
-        );
-
-        let mut event = function(
-            "event",
-            Vec::new(),
-            Block {
-                statements: vec![statement(StatementKind::BufferStore {
-                    buffer: crate::BufferRef::Direct(BufferId::new(3)),
-                    channel: None,
-                    index: Value::Constant(ScalarValue::I32(0)),
-                    value: Value::Constant(ScalarValue::F32(1.0)),
-                    bounds: BoundsMode::Clamp,
-                })],
-            },
-        );
-        event.kind = FunctionKind::Event(crate::EventId::new(0));
-
-        let mut program = Program::new(
-            CompileConfig::new(48_000.0, 64).expect("valid test config"),
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types = vec![
-            Type::Scalar(ScalarType::F32),
-            Type::Scalar(ScalarType::I32),
-            Type::Buffer {
-                element: ScalarType::F32,
-                channels: crate::BufferChannels::Mono,
-                access: AccessMode::ReadWrite,
-            },
-            Type::Slice {
-                element: ScalarType::F32,
-                access: AccessMode::ReadWrite,
-            },
-        ];
-        program.interface.buffers = (0..5)
-            .map(|index| crate::Buffer {
-                name: format!("buffer_{index}"),
-                element: ScalarType::F32,
-                channels: crate::BufferChannels::Mono,
-                access: AccessMode::ReadWrite,
-            })
-            .collect();
-        program.interface.events.push(crate::Event {
-            schema: Default::default(),
-            name: "event".to_owned(),
-            params: Vec::new(),
-            handler: FunctionId::new(5),
-        });
-        program.functions = vec![
-            init,
-            process,
-            write_buffer,
-            write_slice,
-            unreachable_write,
-            event,
-        ];
-
-        let effects =
-            analyze_buffer_writes(&program).expect("buffer-write analysis should succeed");
-        assert!(effects.may_write(BufferId::new(0)));
-        assert!(effects.may_write(BufferId::new(1)));
-        assert!(!effects.may_write(BufferId::new(2)));
-        assert!(effects.may_write(BufferId::new(3)));
-        assert!(!effects.may_write(BufferId::new(4)));
-    }
-
-    #[test]
-    fn buffer_writes_narrow_constant_collection_slots_and_widen_unknown_selectors() {
-        let i32_ty = TypeId::new(1);
-        let mut init = function("init", Vec::new(), Block::default());
-        init.kind = FunctionKind::Init;
-        let mut process = function(
-            "process",
-            process_function_params(i32_ty),
-            Block {
-                statements: vec![statement(StatementKind::BufferStore {
-                    buffer: crate::BufferRef::ArrayElement {
-                        first: BufferId::new(0),
-                        len: 4,
-                        selector: Value::Constant(ScalarValue::I32(2)),
-                        bounds: BoundsMode::Clamp,
-                    },
-                    channel: None,
-                    index: Value::Constant(ScalarValue::I32(0)),
-                    value: Value::Constant(ScalarValue::F32(1.0)),
-                    bounds: BoundsMode::Clamp,
-                })],
-            },
-        );
-        process.kind = FunctionKind::Process;
-
-        let mut program = Program::new(
-            CompileConfig::new(48_000.0, 64).expect("valid test config"),
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types = vec![Type::Scalar(ScalarType::F32), Type::Scalar(ScalarType::I32)];
-        program.interface.buffers = (0..4)
-            .map(|index| crate::Buffer {
-                name: format!("bank[{index}]"),
-                element: ScalarType::F32,
-                channels: crate::BufferChannels::Mono,
-                access: AccessMode::ReadWrite,
-            })
-            .collect();
-        program.functions = vec![init, process];
-
-        let exact = analyze_buffer_writes(&program).expect("analysis should succeed");
-        assert_eq!(exact.buffers(), &[false, false, true, false]);
-
-        let process = &mut program.functions[1];
-        process.locals.push(Local {
-            integer_range: None,
-            name: Some("selector".to_owned()),
-            ty: i32_ty,
-        });
-        process.body.statements.insert(
-            0,
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Load(Place {
-                    base: PlaceBase::Parameter(ParameterId::new(0)),
-                    projections: Vec::new(),
-                }),
-            }),
-        );
-        let StatementKind::BufferStore { buffer, .. } = &mut process.body.statements[1].kind else {
-            panic!("expected buffer store")
-        };
-        let crate::BufferRef::ArrayElement { selector, .. } = buffer else {
-            panic!("expected buffer collection selection")
-        };
-        *selector = Value::Local(LocalId::new(0));
-
-        let unknown = analyze_buffer_writes(&program).expect("analysis should succeed");
-        assert_eq!(unknown.buffers(), &[true, true, true, true]);
-    }
-
-    #[test]
-    fn buffer_writes_translate_slots_through_nested_collection_subspans() {
-        let i32_ty = TypeId::new(1);
-        let parent_span_ty = TypeId::new(2);
-        let child_span_ty = TypeId::new(3);
-        let mut init = function("init", Vec::new(), Block::default());
-        init.kind = FunctionKind::Init;
-        let mut process = function(
-            "process",
-            process_function_params(i32_ty),
-            Block {
-                statements: vec![statement(StatementKind::Call {
-                    results: Vec::new(),
-                    function: FunctionId::new(2),
-                    args: vec![CallArgument::BufferSpan(crate::BufferSpanRef::Interface {
-                        first: BufferId::new(0),
-                        len: 4,
-                    })],
-                })],
-            },
-        );
-        process.kind = FunctionKind::Process;
-        let parent = function(
-            "parent",
-            vec![crate::FunctionParam {
-                integer_range: None,
-                name: "bank".to_owned(),
-                ty: parent_span_ty,
-                mode: crate::PassingMode::Value,
-            }],
-            Block {
-                statements: vec![statement(StatementKind::Call {
-                    results: Vec::new(),
-                    function: FunctionId::new(3),
-                    args: vec![CallArgument::BufferSpan(crate::BufferSpanRef::Parameter {
-                        span: ParameterId::new(0),
-                        start: 1,
-                        len: 2,
-                    })],
-                })],
-            },
-        );
-        let child = function(
-            "child",
-            vec![crate::FunctionParam {
-                integer_range: None,
-                name: "clips".to_owned(),
-                ty: child_span_ty,
-                mode: crate::PassingMode::Value,
-            }],
-            Block {
-                statements: vec![statement(StatementKind::BufferParamStore {
-                    parameter: crate::BufferParamRef::ArrayElement {
-                        span: ParameterId::new(0),
-                        selector: Value::Constant(ScalarValue::I32(1)),
-                        bounds: BoundsMode::Clamp,
-                    },
-                    channel: None,
-                    index: Value::Constant(ScalarValue::I32(0)),
-                    value: Value::Constant(ScalarValue::F32(1.0)),
-                    bounds: BoundsMode::Clamp,
-                })],
-            },
-        );
-
-        let mut program = Program::new(
-            CompileConfig::new(48_000.0, 64).expect("valid test config"),
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types = vec![
-            Type::Scalar(ScalarType::F32),
-            Type::Scalar(ScalarType::I32),
-            Type::BufferSpan {
-                element: ScalarType::F32,
-                channels: crate::BufferChannels::Mono,
-                access: AccessMode::ReadWrite,
-                len: 4,
-            },
-            Type::BufferSpan {
-                element: ScalarType::F32,
-                channels: crate::BufferChannels::Mono,
-                access: AccessMode::ReadWrite,
-                len: 2,
-            },
-        ];
-        program.interface.buffers = (0..4)
-            .map(|index| crate::Buffer {
-                name: format!("bank[{index}]"),
-                element: ScalarType::F32,
-                channels: crate::BufferChannels::Mono,
-                access: AccessMode::ReadWrite,
-            })
-            .collect();
-        program.functions = vec![init, process, parent, child];
-
-        let effects = analyze_buffer_writes(&program).expect("analysis should succeed");
-        assert_eq!(effects.buffers(), &[false, false, true, false]);
-    }
-
-    #[test]
-    fn effects_distinguish_pure_and_read_only_functions() {
-        let mut pure = function(
-            "pure",
-            Vec::new(),
-            Block {
-                statements: vec![statement(StatementKind::Return { values: Vec::new() })],
-            },
-        );
-        pure.params.push(crate::FunctionParam {
-            integer_range: None,
-            name: "value".to_owned(),
-            ty: TypeId::new(0),
-            mode: crate::PassingMode::Value,
-        });
-        pure.locals.push(Local {
-            integer_range: None,
-            name: None,
-            ty: TypeId::new(0),
-        });
-        pure.body.statements.insert(
-            0,
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Load(Place {
-                    base: PlaceBase::Parameter(ParameterId::new(0)),
-                    projections: Vec::new(),
-                }),
-            }),
-        );
-        let reader = function(
-            "reader",
-            Vec::new(),
-            Block {
-                statements: vec![statement(StatementKind::Assign {
-                    destination: Place::local(crate::LocalId::new(0)),
-                    value: Rvalue::Load(Place {
-                        base: PlaceBase::State(crate::StateId::new(0)),
-                        projections: Vec::new(),
-                    }),
-                })],
-            },
-        );
-        let mut program = Program::new(
-            CompileConfig {
-                sample_rate: 48_000.0,
-                block_size: 64,
-            },
-            FunctionId::new(0),
-            FunctionId::new(0),
-        );
-        program.types.push(Type::Scalar(ScalarType::F32));
-        program.functions = vec![pure, reader];
-
-        let analysis = analyze_effects(&program);
-        assert!(analysis.function(FunctionId::new(0)).is_memory_free());
-        assert!(analysis.function(FunctionId::new(1)).is_read_only());
-        assert!(analysis
-            .function(FunctionId::new(1))
-            .reads
-            .contains(MemoryRegionSet::STATE));
-    }
-
-    #[test]
-    fn failure_effects_match_lowered_runtime_checks() {
-        let f32_ty = TypeId::new(0);
-        let i32_ty = TypeId::new(1);
-        let array_ty = TypeId::new(2);
-        let slice_ty = TypeId::new(3);
-        let expression_function = |name: &str, ty: TypeId, value: Rvalue| {
-            let mut function = function(name, Vec::new(), Block::default());
-            function.locals.push(Local {
-                integer_range: None,
-                name: None,
-                ty,
-            });
-            function
-                .body
-                .statements
-                .push(statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(0)),
-                    value,
-                }));
-            function
-        };
-        let float_divide = expression_function(
-            "float_divide",
-            f32_ty,
-            Rvalue::Binary {
-                op: BinaryOp::Divide,
-                lhs: Value::Constant(ScalarValue::F32(1.0)),
-                rhs: Value::Constant(ScalarValue::F32(2.0)),
-            },
-        );
-        let integer_divide = expression_function(
-            "integer_divide",
-            i32_ty,
-            Rvalue::Binary {
-                op: BinaryOp::Divide,
-                lhs: Value::Constant(ScalarValue::I32(1)),
-                rhs: Value::Constant(ScalarValue::I32(0)),
-            },
-        );
-        let indexed_array = |name: &str, bounds| {
-            let mut function = function(name, Vec::new(), Block::default());
-            function.locals.extend([
-                Local {
-                    integer_range: None,
-                    name: None,
-                    ty: f32_ty,
-                },
-                Local {
-                    integer_range: None,
-                    name: None,
-                    ty: array_ty,
-                },
-            ]);
-            function
-                .body
-                .statements
-                .push(statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(0)),
-                    value: Rvalue::Load(Place {
-                        base: PlaceBase::Local(LocalId::new(1)),
-                        projections: vec![Projection::Index {
-                            index: Value::Constant(ScalarValue::I32(0)),
-                            bounds,
-                        }],
-                    }),
-                }));
-            function
-        };
-        let clamped_array = indexed_array("clamped_array", BoundsMode::Clamp);
-        let checked_array = indexed_array("checked_array", BoundsMode::Checked);
-        let mut clamped_slice = function("clamped_slice", Vec::new(), Block::default());
-        clamped_slice.locals.extend([
-            Local {
-                integer_range: None,
-                name: None,
-                ty: f32_ty,
-            },
-            Local {
-                integer_range: None,
-                name: None,
-                ty: slice_ty,
-            },
-        ]);
-        clamped_slice
-            .body
-            .statements
-            .push(statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::SliceLoad {
-                    slice: Value::Local(LocalId::new(1)),
-                    index: Value::Constant(ScalarValue::I32(0)),
-                    bounds: BoundsMode::Clamp,
-                },
-            }));
-        let call = |name: &str, callee: u32| {
-            function(
-                name,
-                Vec::new(),
-                Block {
-                    statements: vec![statement(StatementKind::Call {
-                        results: Vec::new(),
-                        function: FunctionId::new(callee),
-                        args: Vec::new(),
-                    })],
-                },
-            )
-        };
-        let slice_copy = |name: &str, preflight| {
-            let mut function = function(name, Vec::new(), Block::default());
-            function.locals.extend([
-                Local {
-                    integer_range: None,
-                    name: None,
-                    ty: slice_ty,
-                },
-                Local {
-                    integer_range: None,
-                    name: None,
-                    ty: slice_ty,
-                },
-            ]);
-            function
-                .body
-                .statements
-                .push(statement(StatementKind::SliceCopy {
-                    copies: vec![crate::SliceCopy {
-                        destination: Value::Local(LocalId::new(0)),
-                        source: Value::Local(LocalId::new(1)),
-                    }],
-                    preflight,
-                }));
-            function
-        };
-
-        let mut program = Program::new(
-            CompileConfig {
-                sample_rate: 48_000.0,
-                block_size: 64,
-            },
-            FunctionId::new(0),
-            FunctionId::new(0),
-        );
-        program.types = vec![
-            Type::Scalar(ScalarType::F32),
-            Type::Scalar(ScalarType::I32),
-            Type::Array {
-                element: f32_ty,
-                len: 4,
-            },
-            Type::Slice {
-                element: ScalarType::F32,
-                access: AccessMode::ReadOnly,
-            },
-        ];
-        program.functions = vec![
-            float_divide,
-            integer_divide,
-            clamped_array,
-            checked_array,
-            clamped_slice,
-            call("calls_float_divide", 0),
-            call("calls_integer_divide", 1),
-            slice_copy("checked_slice_copy", crate::SliceCopyPreflight::Required),
-            slice_copy(
-                "proven_slice_copy",
-                crate::SliceCopyPreflight::ProvenUnnecessary,
-            ),
-        ];
-
-        let analysis = analyze_effects(&program);
-        assert!(!analysis.function(FunctionId::new(0)).may_fail);
-        assert!(analysis.function(FunctionId::new(1)).may_fail);
-        assert!(!analysis.function(FunctionId::new(2)).may_fail);
-        assert!(analysis.function(FunctionId::new(3)).may_fail);
-        assert!(analysis.function(FunctionId::new(4)).may_fail);
-        assert!(!analysis.function(FunctionId::new(5)).may_fail);
-        assert!(analysis.function(FunctionId::new(6)).may_fail);
-        assert!(analysis.function(FunctionId::new(7)).may_fail);
-        assert!(!analysis.function(FunctionId::new(8)).may_fail);
-    }
-
-    #[test]
-    fn integer_division_by_a_known_nonzero_value_cannot_fail() {
-        for op in [BinaryOp::Divide, BinaryOp::Remainder] {
-            for divisor in [-1, 0, 1, 2] {
-                for (lhs, rhs) in [
-                    (ScalarValue::I32(i32::MIN), ScalarValue::I32(divisor)),
-                    (
-                        ScalarValue::I64(i64::MIN),
-                        ScalarValue::I64(i64::from(divisor)),
-                    ),
-                ] {
-                    let value = Rvalue::Binary {
-                        op,
-                        lhs: Value::Constant(lhs),
-                        rhs: Value::Constant(rhs),
-                    };
-                    assert_eq!(rvalue_may_fail(&[], &[], &value), divisor == 0);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fixed_buffer_collection_failure_effects_match_bounds_mode() {
-        let argument = |bounds| {
-            CallArgument::Buffer(crate::BufferRef::ArrayElement {
-                first: BufferId::new(0),
-                len: 4,
-                selector: Value::Constant(ScalarValue::I32(-1)),
-                bounds,
-            })
-        };
-
-        assert!(!call_argument_may_fail(&argument(BoundsMode::Clamp)));
-        assert!(call_argument_may_fail(&argument(BoundsMode::Checked)));
-        assert!(!call_argument_may_fail(&argument(BoundsMode::Unchecked)));
-    }
-
-    #[test]
-    fn access_mode_type_remains_a_logical_fact() {
-        assert_ne!(AccessMode::ReadOnly, AccessMode::ReadWrite);
-    }
-
-    #[test]
-    fn integer_ranges_cover_wrapping_arithmetic_edges() {
-        use BinaryOp::*;
-        for scalar in [ScalarType::I32, ScalarType::I64] {
-            let (min, max) = integer_type_bounds(scalar).unwrap();
-            let intervals = [
-                (min, min + 2),
-                (-64, -31),
-                (-8, 8),
-                (0, 0),
-                (0, 31),
-                (1, 4),
-                (31, 33),
-                (63, 65),
-                (max - 2, max),
-            ];
-            for (a, b) in intervals {
-                for (c, d) in intervals {
-                    for op in [
-                        Divide, Remainder, BitAnd, BitOr, BitXor, ShiftLeft, ShiftRight,
-                    ] {
-                        let range = range_of_binary(
-                            op,
-                            IntegerRange::new(scalar, a, b).unwrap(),
-                            IntegerRange::new(scalar, c, d).unwrap(),
-                        )
-                        .unwrap();
-                        for lhs in [a, a + (b - a) / 2, b] {
-                            for rhs in [c, c + (d - c) / 2, d] {
-                                let value = |n: i64| {
-                                    if scalar == ScalarType::I32 {
-                                        ScalarValue::I32(n as i32)
-                                    } else {
-                                        ScalarValue::I64(n)
-                                    }
-                                };
-                                if let Some(result) =
-                                    crate::constant_eval::binary(op, value(lhs), value(rhs))
-                                {
-                                    let result = match result {
-                                        ScalarValue::I32(n) => i64::from(n),
-                                        ScalarValue::I64(n) => n,
-                                        _ => unreachable!(),
-                                    };
-                                    assert!(
-                                        range.contains(result),
-                                        "{scalar:?} {op:?} {lhs} {rhs}: {result} outside {range:?}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let range = |min, max| IntegerRange::new(ScalarType::I32, min, max).unwrap();
-        assert_eq!(
-            range_of_binary(ShiftLeft, range(0, 511), range(1, 1)),
-            Some(range(0, 1022))
-        );
-        assert_eq!(
-            range_of_binary(Remainder, range(0, 10000), range(1024, 1024)),
-            Some(range(0, 1023))
-        );
-        assert_eq!(
-            range_of_binary(
-                BitAnd,
-                range(i64::from(i32::MIN), i64::from(i32::MAX)),
-                range(1023, 1023)
-            ),
-            Some(range(0, 1023))
-        );
-    }
-
-    #[test]
-    fn min_max_keep_one_sided_bounds_for_unknown_operands() {
-        let program = range_test_program(vec![], vec![]);
-        for scalar in [ScalarType::I32, ScalarType::I64] {
-            let (min, max) = integer_type_bounds(scalar).unwrap();
-            let constant = match scalar {
-                ScalarType::I32 => Value::Constant(ScalarValue::I32(64)),
-                _ => Value::Constant(ScalarValue::I64(64)),
-            };
-            let unknown = Value::Local(LocalId::new(0));
-            for args in [vec![unknown, constant], vec![constant, unknown]] {
-                for (intrinsic, expected) in [
-                    (crate::Intrinsic::Min, (min, 64)),
-                    (crate::Intrinsic::Max, (64, max)),
-                ] {
-                    let range = range_of_rvalue(
-                        &program,
-                        &Rvalue::Intrinsic {
-                            intrinsic,
-                            args: args.clone(),
-                        },
-                        &[],
-                        &[None],
-                    )
-                    .unwrap();
-                    assert_eq!((range.min(), range.max()), expected);
-                }
-            }
-        }
-        assert!(range_of_rvalue(
-            &program,
-            &Rvalue::Intrinsic {
-                intrinsic: crate::Intrinsic::Min,
-                args: vec![
-                    Value::Local(LocalId::new(0)),
-                    Value::Constant(ScalarValue::F32(64.0))
-                ],
-            },
-            &[],
-            &[None]
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn integer_ranges_include_the_segment_contract_and_checked_arithmetic() {
-        let i32_ty = TypeId::new(0);
-        let mut process = Function {
-            name: "process".to_owned(),
-            kind: FunctionKind::Process,
-            attributes: FunctionAttributes::default(),
-            params: process_function_params(i32_ty),
-            results: Vec::new(),
-            locals: vec![
-                Local {
-                    integer_range: None,
-                    name: None,
-                    ty: i32_ty,
-                },
-                Local {
-                    integer_range: None,
-                    name: None,
-                    ty: i32_ty,
-                },
-            ],
-            body: Block::default(),
-            source: SourceSpan::UNKNOWN,
-        };
-        process.body.statements.extend([
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Load(Place {
-                    base: PlaceBase::Parameter(ParameterId::new(
-                        crate::PROCESS_FRAMES_PARAM_INDEX as u32,
-                    )),
-                    projections: Vec::new(),
-                }),
-            }),
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(1)),
-                value: Rvalue::Binary {
-                    op: BinaryOp::Add,
-                    lhs: Value::Local(LocalId::new(0)),
-                    rhs: Value::Constant(ScalarValue::I32(1)),
-                },
-            }),
-        ]);
-        let init = Function {
-            name: "init".to_owned(),
-            kind: FunctionKind::Init,
-            attributes: FunctionAttributes::default(),
-            params: Vec::new(),
-            results: Vec::new(),
-            locals: Vec::new(),
-            body: Block::default(),
-            source: SourceSpan::UNKNOWN,
-        };
-        let mut program = Program::new(
-            CompileConfig {
-                sample_rate: 48_000.0,
-                block_size: 64,
-            },
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types.push(Type::Scalar(ScalarType::I32));
-        program.functions = vec![init, process];
-
-        let ranges = analyze_integer_ranges(&program, FunctionId::new(1));
-        assert_eq!(
-            ranges.parameter(ParameterId::new(crate::PROCESS_FRAMES_PARAM_INDEX as u32)),
-            IntegerRange::new(ScalarType::I32, 0, 64)
-        );
-        assert_eq!(
-            ranges.local(LocalId::new(1)),
-            IntegerRange::new(ScalarType::I32, 1, 65)
-        );
-    }
-
-    #[test]
-    fn integer_ranges_preserve_unmodified_branch_and_loop_state() {
-        let i32_ty = TypeId::new(0);
-        let local = || Local {
-            integer_range: None,
-            name: None,
-            ty: i32_ty,
-        };
-        let assign = |local, value| {
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(local)),
-                value: Rvalue::Use(Value::Constant(ScalarValue::I32(value))),
-            })
-        };
-        let copy = |destination, source| {
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(destination)),
-                value: Rvalue::Use(Value::Local(LocalId::new(source))),
-            })
-        };
-
-        let mut process = function("process", process_function_params(i32_ty), Block::default());
-        process.kind = FunctionKind::Process;
-        process.locals = vec![local(), local(), local(), local(), local(), local()];
-        process.body.statements.extend([
-            assign(0, 10),
-            assign(1, 1),
-            statement(StatementKind::If {
-                condition: Value::Constant(ScalarValue::Bool(true)),
-                then_block: Block {
-                    statements: vec![assign(1, 3)],
-                },
-                else_block: Block::default(),
-            }),
-            copy(2, 1),
-            statement(StatementKind::Loop {
-                body: Block {
-                    statements: vec![assign(3, 8)],
-                },
-            }),
-            copy(4, 0),
-            copy(5, 3),
-        ]);
-
-        let mut init = function("init", Vec::new(), Block::default());
-        init.kind = FunctionKind::Init;
-        let mut program = Program::new(
-            CompileConfig::new(48_000.0, 64).expect("valid test config"),
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types.push(Type::Scalar(ScalarType::I32));
-        program.functions = vec![init, process];
-
-        let ranges = analyze_integer_ranges(&program, FunctionId::new(1));
-        assert_eq!(
-            ranges.local(LocalId::new(2)),
-            IntegerRange::new(ScalarType::I32, 1, 3)
-        );
-        assert_eq!(
-            ranges.local(LocalId::new(4)),
-            IntegerRange::new(ScalarType::I32, 10, 10)
-        );
-        assert_eq!(ranges.local(LocalId::new(5)), None);
-    }
-
-    #[test]
-    fn integer_ranges_flow_through_calls_and_remain_conservative() {
-        let i32_ty = TypeId::new(0);
-        let value_parameter = || crate::FunctionParam {
-            integer_range: None,
-            name: "value".to_owned(),
-            ty: i32_ty,
-            mode: crate::PassingMode::Value,
-        };
-        let readonly_parameter = || crate::FunctionParam {
-            mode: crate::PassingMode::ReadOnlyReference,
-            ..value_parameter()
-        };
-        let ranged_local = || Local {
-            integer_range: Some(crate::IntegerRangeInvariant {
-                min: ScalarValue::I32(0),
-                max: ScalarValue::I32(7),
-                mode: crate::IntegerRangeMode::Wrap,
-            }),
-            name: None,
-            ty: i32_ty,
-        };
-        let plain_local = || Local {
-            integer_range: None,
-            name: None,
-            ty: i32_ty,
-        };
-
-        let mut normalize = function("normalize", vec![value_parameter()], Block::default());
-        normalize.results.push(i32_ty);
-        normalize.locals.push(ranged_local());
-        normalize.body.statements.extend([
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Load(Place {
-                    base: PlaceBase::Parameter(ParameterId::new(0)),
-                    projections: Vec::new(),
-                }),
-            }),
-            statement(StatementKind::Return {
-                values: vec![Value::Local(LocalId::new(0))],
-            }),
-        ]);
-
-        let mut forward = function("forward", vec![value_parameter()], Block::default());
-        forward.results.push(i32_ty);
-        forward.locals.push(plain_local());
-        forward.body.statements.extend([
-            statement(StatementKind::Call {
-                results: vec![LocalId::new(0)],
-                function: FunctionId::new(2),
-                args: vec![CallArgument::Place(Place {
-                    base: PlaceBase::Parameter(ParameterId::new(0)),
-                    projections: Vec::new(),
-                })],
-            }),
-            statement(StatementKind::Return {
-                values: vec![Value::Local(LocalId::new(0))],
-            }),
-        ]);
-
-        let consume = function("consume", vec![readonly_parameter()], Block::default());
-        let mixed = function("mixed", vec![value_parameter()], Block::default());
-
-        let mut known_caller = function("known_caller", Vec::new(), Block::default());
-        known_caller.locals.extend([ranged_local(), plain_local()]);
-        known_caller.body.statements.extend([
-            statement(StatementKind::Call {
-                results: vec![LocalId::new(1)],
-                function: FunctionId::new(3),
-                args: vec![CallArgument::Value(Value::Local(LocalId::new(0)))],
-            }),
-            statement(StatementKind::Call {
-                results: Vec::new(),
-                function: FunctionId::new(4),
-                args: vec![CallArgument::Place(Place::local(LocalId::new(1)))],
-            }),
-            statement(StatementKind::Call {
-                results: Vec::new(),
-                function: FunctionId::new(5),
-                args: vec![CallArgument::Value(Value::Local(LocalId::new(1)))],
-            }),
-        ]);
-
-        let mut unknown_caller = function("unknown_caller", Vec::new(), Block::default());
-        unknown_caller.locals.push(plain_local());
-        unknown_caller
-            .body
-            .statements
-            .push(statement(StatementKind::Call {
-                results: Vec::new(),
-                function: FunctionId::new(5),
-                args: vec![CallArgument::Value(Value::Local(LocalId::new(0)))],
-            }));
-
-        let mut recursive = function("recursive", vec![value_parameter()], Block::default());
-        recursive.locals.push(plain_local());
-        recursive.body.statements.extend([
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Load(Place {
-                    base: PlaceBase::Parameter(ParameterId::new(0)),
-                    projections: Vec::new(),
-                }),
-            }),
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Binary {
-                    op: BinaryOp::Add,
-                    lhs: Value::Local(LocalId::new(0)),
-                    rhs: Value::Constant(ScalarValue::I32(1)),
-                },
-            }),
-            statement(StatementKind::Call {
-                results: Vec::new(),
-                function: FunctionId::new(8),
-                args: vec![CallArgument::Value(Value::Local(LocalId::new(0)))],
-            }),
-        ]);
-
-        let mut recursive_caller = function("recursive_caller", Vec::new(), Block::default());
-        recursive_caller.locals.push(ranged_local());
-        recursive_caller
-            .body
-            .statements
-            .push(statement(StatementKind::Call {
-                results: Vec::new(),
-                function: FunctionId::new(8),
-                args: vec![CallArgument::Value(Value::Local(LocalId::new(0)))],
-            }));
-
-        let mut init = function("init", Vec::new(), Block::default());
-        init.kind = FunctionKind::Init;
-        let mut process = function("process", process_function_params(i32_ty), Block::default());
-        process.kind = FunctionKind::Process;
-        let mut program = Program::new(
-            CompileConfig {
-                sample_rate: 48_000.0,
-                block_size: 64,
-            },
-            FunctionId::new(0),
-            FunctionId::new(1),
-        );
-        program.types.push(Type::Scalar(ScalarType::I32));
-        program.functions = vec![
-            init,
-            process,
-            normalize,
-            forward,
-            consume,
-            mixed,
-            known_caller,
-            unknown_caller,
-            recursive,
-            recursive_caller,
-        ];
-
-        let ranges = analyze_program_integer_ranges(&program);
-        let expected = IntegerRange::new(ScalarType::I32, 0, 7);
-        assert_eq!(
-            ranges
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            expected
-        );
-        assert_eq!(
-            ranges
-                .function(FunctionId::new(3))
-                .and_then(|ranges| ranges.result(0)),
-            expected
-        );
-        assert_eq!(
-            ranges
-                .function(FunctionId::new(4))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            expected
-        );
-        assert_eq!(
-            ranges
-                .function(FunctionId::new(6))
-                .and_then(|ranges| ranges.local(LocalId::new(1))),
-            expected
-        );
-        assert_eq!(
-            ranges
-                .function(FunctionId::new(5))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            None,
-            "one unknown call site must invalidate an inferred parameter range"
-        );
-        assert_eq!(
-            ranges
-                .function(FunctionId::new(8))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            None,
-            "an unresolved recursive call must prevent external specialization"
-        );
-    }
-
-    #[test]
-    fn readonly_reference_ranges_require_disjoint_writable_arguments() {
-        let build = |aliases: bool| {
-            let i32_ty = TypeId::new(0);
-            let parameter = |name: &str, mode: crate::PassingMode| crate::FunctionParam {
-                integer_range: None,
-                name: name.to_owned(),
-                ty: i32_ty,
-                mode,
-            };
-            let local = || Local {
-                integer_range: None,
-                name: None,
-                ty: i32_ty,
-            };
-
-            let mut callee = function(
-                "callee",
-                vec![
-                    parameter("read", crate::PassingMode::ReadOnlyReference),
-                    parameter("write", crate::PassingMode::ReadWriteReference),
-                ],
-                Block::default(),
-            );
-            callee.locals.push(local());
-            callee.body.statements.extend([
-                statement(StatementKind::Assign {
-                    destination: Place {
-                        base: PlaceBase::Parameter(ParameterId::new(1)),
-                        projections: Vec::new(),
-                    },
-                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(100))),
-                }),
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(0)),
-                    value: Rvalue::Load(Place {
-                        base: PlaceBase::Parameter(ParameterId::new(0)),
-                        projections: Vec::new(),
-                    }),
-                }),
-            ]);
-
-            let mut caller = function("caller", Vec::new(), Block::default());
-            caller.locals.extend([local(), local()]);
-            caller.body.statements.extend([
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(0)),
-                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
-                }),
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(1)),
-                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
-                }),
-                statement(StatementKind::Call {
-                    results: Vec::new(),
-                    function: FunctionId::new(2),
-                    args: vec![
-                        CallArgument::Place(Place::local(LocalId::new(0))),
-                        CallArgument::Place(Place::local(LocalId::new(u32::from(!aliases)))),
-                    ],
-                }),
-            ]);
-
-            let mut init = function("init", Vec::new(), Block::default());
-            init.kind = FunctionKind::Init;
-            let mut process =
-                function("process", process_function_params(i32_ty), Block::default());
-            process.kind = FunctionKind::Process;
-            let mut program = Program::new(
-                CompileConfig::new(48_000.0, 64).expect("valid test config"),
-                FunctionId::new(0),
-                FunctionId::new(1),
-            );
-            program.types.push(Type::Scalar(ScalarType::I32));
-            program.functions = vec![init, process, callee, caller];
-            program
-        };
-
-        let aliased = analyze_program_integer_ranges(&build(true));
-        assert_eq!(
-            aliased
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            None,
-            "a writable alias must invalidate the readonly entry range"
-        );
-        assert_eq!(
-            aliased
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.local(LocalId::new(0))),
-            None,
-            "a load through the invalidated readonly reference must remain unknown"
-        );
-
-        let disjoint = analyze_program_integer_ranges(&build(false));
-        let zero = IntegerRange::new(ScalarType::I32, 0, 0);
-        assert_eq!(
-            disjoint
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            zero,
-            "a distinct writable local must not discard the readonly range"
-        );
-        assert_eq!(
-            disjoint
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.local(LocalId::new(0))),
-            zero
-        );
-    }
-
-    #[test]
-    fn dynamic_reference_writes_invalidate_only_aliased_caller_ranges() {
-        let build = |aliases: bool| {
-            let i32_ty = TypeId::new(0);
-            let slice_ty = TypeId::new(1);
-            let mut callee = function(
-                "callee",
-                vec![
-                    test_parameter("read", i32_ty, crate::PassingMode::ReadOnlyReference),
-                    test_parameter("write", i32_ty, crate::PassingMode::ReadWriteReference),
-                ],
-                Block::default(),
-            );
-            callee.locals.push(test_local(i32_ty));
-            callee.body.statements.extend([
-                statement(StatementKind::Assign {
-                    destination: Place {
-                        base: PlaceBase::Parameter(ParameterId::new(1)),
-                        projections: Vec::new(),
-                    },
-                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(100))),
-                }),
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(0)),
-                    value: Rvalue::Load(Place {
-                        base: PlaceBase::Parameter(ParameterId::new(0)),
-                        projections: Vec::new(),
-                    }),
-                }),
-            ]);
-
-            let mut caller = function("caller", Vec::new(), Block::default());
-            caller.locals.extend([
-                test_local(i32_ty),
-                test_local(i32_ty),
-                test_local(slice_ty),
-                test_local(i32_ty),
-            ]);
-            caller.body.statements.extend([
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(0)),
-                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
-                }),
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(1)),
-                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(1))),
-                }),
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(2)),
-                    value: Rvalue::MakeSlice {
-                        source: SliceSource::Place(Place::local(LocalId::new(u32::from(!aliases)))),
-                        start: Value::Constant(ScalarValue::I32(0)),
-                        len: Value::Constant(ScalarValue::I32(1)),
-                        bounds: BoundsMode::Unchecked,
-                        access: AccessMode::ReadWrite,
-                    },
-                }),
-                statement(StatementKind::Call {
-                    results: Vec::new(),
-                    function: FunctionId::new(2),
-                    args: vec![
-                        CallArgument::Place(Place::local(LocalId::new(0))),
-                        CallArgument::SliceElement {
-                            slice: Value::Local(LocalId::new(2)),
-                            index: Value::Constant(ScalarValue::I32(0)),
-                            bounds: BoundsMode::Unchecked,
-                        },
-                    ],
-                }),
-                statement(StatementKind::Assign {
-                    destination: Place::local(LocalId::new(3)),
-                    value: Rvalue::Use(Value::Local(LocalId::new(0))),
-                }),
-            ]);
-
-            range_test_program(
-                vec![
-                    Type::Scalar(ScalarType::I32),
-                    Type::Slice {
-                        element: ScalarType::I32,
-                        access: AccessMode::ReadWrite,
-                    },
-                ],
-                vec![callee, caller],
-            )
-        };
-
-        let aliased = analyze_program_integer_ranges(&build(true));
-        assert_eq!(
-            aliased
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            None,
-            "a dynamic writable alias must invalidate the callee's readonly range"
-        );
-        assert_eq!(
-            aliased
-                .function(FunctionId::new(3))
-                .and_then(|ranges| ranges.local(LocalId::new(3))),
-            None,
-            "a dynamic writable alias must invalidate the caller's surviving fact"
-        );
-
-        let disjoint = analyze_program_integer_ranges(&build(false));
-        let zero = IntegerRange::new(ScalarType::I32, 0, 0);
-        assert_eq!(
-            disjoint
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.parameter(ParameterId::new(0))),
-            zero
-        );
-        assert_eq!(
-            disjoint
-                .function(FunctionId::new(3))
-                .and_then(|ranges| ranges.local(LocalId::new(3))),
-            zero,
-            "a descriptor backed by another local must preserve the fact"
-        );
-    }
-
-    #[test]
-    fn direct_slice_writes_invalidate_backing_local_ranges() {
-        let i32_ty = TypeId::new(0);
-        let slice_ty = TypeId::new(1);
-        let mut caller = function("caller", Vec::new(), Block::default());
-        caller
-            .locals
-            .extend([test_local(i32_ty), test_local(slice_ty), test_local(i32_ty)]);
-        caller.body.statements.extend([
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
-            }),
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(1)),
-                value: Rvalue::MakeSlice {
-                    source: SliceSource::Place(Place::local(LocalId::new(0))),
-                    start: Value::Constant(ScalarValue::I32(0)),
-                    len: Value::Constant(ScalarValue::I32(1)),
-                    bounds: BoundsMode::Unchecked,
-                    access: AccessMode::ReadWrite,
-                },
-            }),
-            statement(StatementKind::SliceStore {
-                slice: Value::Local(LocalId::new(1)),
-                index: Value::Constant(ScalarValue::I32(0)),
-                value: Value::Constant(ScalarValue::I32(100)),
-                bounds: BoundsMode::Unchecked,
-            }),
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(2)),
-                value: Rvalue::Use(Value::Local(LocalId::new(0))),
-            }),
-        ]);
-        let program = range_test_program(
-            vec![
-                Type::Scalar(ScalarType::I32),
-                Type::Slice {
-                    element: ScalarType::I32,
-                    access: AccessMode::ReadWrite,
-                },
-            ],
-            vec![caller],
-        );
-
-        assert_eq!(
-            analyze_program_integer_ranges(&program)
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.local(LocalId::new(2))),
-            None
-        );
-    }
-
-    #[test]
-    fn unrelated_indirect_writes_preserve_local_readonly_ranges() {
-        let i32_ty = TypeId::new(0);
-        let slice_ty = TypeId::new(1);
-        let mut callee = function(
-            "callee",
-            vec![test_parameter(
-                "read",
-                i32_ty,
-                crate::PassingMode::ReadOnlyReference,
-            )],
-            Block::default(),
-        );
-        callee
-            .locals
-            .extend([test_local(i32_ty), test_local(slice_ty), test_local(i32_ty)]);
-        callee.body.statements.extend([
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Use(Value::Constant(ScalarValue::I32(7))),
-            }),
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(1)),
-                value: Rvalue::MakeSlice {
-                    source: SliceSource::Place(Place::local(LocalId::new(0))),
-                    start: Value::Constant(ScalarValue::I32(0)),
-                    len: Value::Constant(ScalarValue::I32(1)),
-                    bounds: BoundsMode::Unchecked,
-                    access: AccessMode::ReadWrite,
-                },
-            }),
-            statement(StatementKind::SliceStore {
-                slice: Value::Local(LocalId::new(1)),
-                index: Value::Constant(ScalarValue::I32(0)),
-                value: Value::Constant(ScalarValue::I32(9)),
-                bounds: BoundsMode::Unchecked,
-            }),
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(2)),
-                value: Rvalue::Load(Place {
-                    base: PlaceBase::Parameter(ParameterId::new(0)),
-                    projections: Vec::new(),
-                }),
-            }),
-        ]);
-
-        let mut caller = function("caller", Vec::new(), Block::default());
-        caller.locals.push(test_local(i32_ty));
-        caller.body.statements.extend([
-            statement(StatementKind::Assign {
-                destination: Place::local(LocalId::new(0)),
-                value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
-            }),
-            statement(StatementKind::Call {
-                results: Vec::new(),
-                function: FunctionId::new(2),
-                args: vec![CallArgument::Place(Place::local(LocalId::new(0)))],
-            }),
-        ]);
-        let program = range_test_program(
-            vec![
-                Type::Scalar(ScalarType::I32),
-                Type::Slice {
-                    element: ScalarType::I32,
-                    access: AccessMode::ReadWrite,
-                },
-            ],
-            vec![callee, caller],
-        );
-        let zero = IntegerRange::new(ScalarType::I32, 0, 0);
-
-        assert_eq!(
-            analyze_program_integer_ranges(&program)
-                .function(FunctionId::new(2))
-                .and_then(|ranges| ranges.local(LocalId::new(2))),
-            zero,
-            "callee-local indirect writes cannot reach caller-owned local storage"
-        );
-    }
-}
+mod tests;

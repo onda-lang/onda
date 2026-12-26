@@ -101,7 +101,7 @@ test("embedded math functions match reference values across both widths", () => 
   }
 
   const binary = {
-    atan2: [[0, 1], [-0, 1], [1, -1], [-1, -1], [1e20, 1]],
+    atan2: [[0, 1], [-0, 1], [0, -1], [-0, -1], [1, -1], [-1, -1], [1e20, 1]],
     pow: [[2, -3], [0.25, 2.5], [-2, 3], [-2, 0.5], [1, Infinity]],
   };
   for (const [intrinsic, inputs] of Object.entries(binary)) {

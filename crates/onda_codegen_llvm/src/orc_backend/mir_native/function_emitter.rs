@@ -9,10 +9,23 @@ impl FunctionEmitter<'_, '_> {
             let name = c_name(&format!("local_{index}"))?;
             let ty = self.module.types.get(local.ty);
             let ptr = LLVMBuildAlloca(self.builder, ty, name.as_ptr());
+            let mut alignment = self.module.layouts.type_alignments[local.ty.index()];
+            if matches!(
+                self.module.program.types[local.ty.index()],
+                Type::Array { .. }
+            ) {
+                let size = self.module.layouts.type_sizes[local.ty.index()];
+                if size >= 32 {
+                    alignment = alignment.max(32);
+                } else if size >= 16 {
+                    alignment = alignment.max(16);
+                }
+                LLVMSetAlignment(ptr, alignment as u32);
+            }
             self.locals.push(PlaceRef {
                 ptr,
                 ty: local.ty,
-                alignment: self.module.layouts.type_alignments[local.ty.index()],
+                alignment,
             });
         }
         match self.function.kind {
@@ -78,10 +91,10 @@ impl FunctionEmitter<'_, '_> {
                 return Ok(true);
             }
             let previous = LLVMGetCurrentDebugLocation2(self.builder);
-            if let Some(debug) = &self.module.source_debug {
+            if let (Some(debug), Some(scope)) = (&self.module.source_debug, self.debug_scope) {
                 LLVMSetCurrentDebugLocation2(
                     self.builder,
-                    debug.location(self.module.context, self.function_index, statement.source),
+                    debug.location_in_scope(self.module.context, scope, statement.source),
                 );
             }
             self.lower_statement(&statement.kind)?;
@@ -513,11 +526,18 @@ impl FunctionEmitter<'_, '_> {
         then_block: &Block,
         else_block: &Block,
     ) -> Result<(), MirCodegenError> {
+        let settled_diamond = matches!(self.function.kind, FunctionKind::Process)
+            && self.loop_stack.is_empty()
+            && block_has_top_level_counted_loop(then_block)
+            && block_has_top_level_counted_loop(else_block);
         let condition = self.lower_value(condition)?;
         let then_bb = append_block(self.module.context, self.declaration.value, "if_then")?;
         let else_bb = append_block(self.module.context, self.declaration.value, "if_else")?;
         let merge_bb = append_block(self.module.context, self.declaration.value, "if_merge")?;
-        LLVMBuildCondBr(self.builder, condition, then_bb, else_bb);
+        let br = LLVMBuildCondBr(self.builder, condition, then_bb, else_bb);
+        if settled_diamond {
+            super::inline_math::mark_preferred_branch(self.module.context, br);
+        }
 
         LLVMPositionBuilderAtEnd(self.builder, then_bb);
         let then_terminated = self.lower_block(then_block)?;
@@ -526,7 +546,12 @@ impl FunctionEmitter<'_, '_> {
         }
 
         LLVMPositionBuilderAtEnd(self.builder, else_bb);
+        let previous_fallback = self.in_settled_fallback;
+        if settled_diamond {
+            self.in_settled_fallback = true;
+        }
         let else_terminated = self.lower_block(else_block)?;
+        self.in_settled_fallback = previous_fallback;
         if !else_terminated {
             LLVMBuildBr(self.builder, merge_bb);
         }
@@ -565,6 +590,9 @@ impl FunctionEmitter<'_, '_> {
             let branch = LLVMBuildBr(self.builder, body_bb);
             self.mark_parallel_latch(branch);
             self.mark_short_memory_loop(branch, body);
+            self.mark_small_fixed_unroll(branch, body);
+            self.mark_wide_transcendental_loop(branch, body);
+            self.mark_outer_sample_defer_unroll(branch);
         }
         LLVMPositionBuilderAtEnd(self.builder, exit_bb);
         // Only emitted breaks can reach this block. A loop with no exit edge
@@ -1039,7 +1067,11 @@ impl FunctionEmitter<'_, '_> {
             Rvalue::Unary { op, operand } => self.lower_unary(*op, *operand),
             Rvalue::Binary { op, lhs, rhs } => self.lower_binary(*op, *lhs, *rhs),
             Rvalue::Compare { op, lhs, rhs } => self.lower_compare(*op, *lhs, *rhs),
-            Rvalue::Cast { value, to } => self.lower_cast(*value, *to),
+            Rvalue::Cast {
+                value,
+                to,
+                exact_int,
+            } => self.lower_cast(*value, *to, *exact_int),
             Rvalue::Intrinsic { intrinsic, args } => self.lower_intrinsic(*intrinsic, args),
             Rvalue::ProcessFrame { offset } => self.lower_process_frame(*offset),
             Rvalue::NormalizeIndex {
@@ -1206,7 +1238,83 @@ impl FunctionEmitter<'_, '_> {
                 }
                 onda_mir::BinaryOp::Divide => LLVMBuildFDiv(self.builder, lhs, rhs, name.as_ptr()),
                 onda_mir::BinaryOp::Remainder => {
-                    LLVMBuildFRem(self.builder, lhs, rhs, name.as_ptr())
+                    // Exact IEEE-754 fast path for the common audio phasor regime
+                    // `0 <= lhs < 2 * rhs` (with `rhs > 0`): when `lhs < rhs`,
+                    // `fmod(lhs, rhs) == lhs`; when `rhs <= lhs < 2 * rhs`,
+                    // Sterbenz's lemma guarantees `lhs - rhs` is bit-exact.
+                    let scalar_ty = llvm_scalar_type(self.module.context, scalar);
+                    let zero = LLVMConstReal(scalar_ty, 0.0);
+                    let ge0 = LLVMBuildFCmp(
+                        self.builder,
+                        LLVMRealPredicate::LLVMRealOGE,
+                        lhs,
+                        zero,
+                        c_name("frem_ge0")?.as_ptr(),
+                    );
+                    let gt0 = LLVMBuildFCmp(
+                        self.builder,
+                        LLVMRealPredicate::LLVMRealOGT,
+                        rhs,
+                        zero,
+                        c_name("frem_gt0")?.as_ptr(),
+                    );
+                    let pos = LLVMBuildAnd(self.builder, ge0, gt0, c_name("frem_pos")?.as_ptr());
+                    let lt1 = LLVMBuildFCmp(
+                        self.builder,
+                        LLVMRealPredicate::LLVMRealOLT,
+                        lhs,
+                        rhs,
+                        c_name("frem_lt1")?.as_ptr(),
+                    );
+                    let diff = LLVMBuildFSub(self.builder, lhs, rhs, c_name("frem_diff")?.as_ptr());
+                    let lt2 = LLVMBuildFCmp(
+                        self.builder,
+                        LLVMRealPredicate::LLVMRealOLT,
+                        diff,
+                        rhs,
+                        c_name("frem_lt2")?.as_ptr(),
+                    );
+                    let in_two =
+                        LLVMBuildOr(self.builder, lt1, lt2, c_name("frem_in_two")?.as_ptr());
+                    let fast_ok =
+                        LLVMBuildAnd(self.builder, pos, in_two, c_name("frem_fast_ok")?.as_ptr());
+                    let fast_val = LLVMBuildSelect(
+                        self.builder,
+                        lt1,
+                        lhs,
+                        diff,
+                        c_name("frem_fast_val")?.as_ptr(),
+                    );
+                    let preheader = LLVMGetInsertBlock(self.builder);
+                    let slow_bb =
+                        append_block(self.module.context, self.declaration.value, "frem_slow")?;
+                    let done_bb =
+                        append_block(self.module.context, self.declaration.value, "frem_done")?;
+                    let br = LLVMBuildCondBr(self.builder, fast_ok, done_bb, slow_bb);
+                    super::inline_math::mark_likely_branch(self.module.context, br);
+
+                    LLVMPositionBuilderAtEnd(self.builder, slow_bb);
+                    let slow_val = super::inline_math::emit_frem_slow_call(
+                        self.module.context,
+                        self.module.module,
+                        self.builder,
+                        scalar,
+                        lhs,
+                        rhs,
+                        self.module.fast_math,
+                    )?;
+                    LLVMBuildBr(self.builder, done_bb);
+
+                    LLVMPositionBuilderAtEnd(self.builder, done_bb);
+                    let phi =
+                        LLVMBuildPhi(self.builder, scalar_ty, c_name("frem_result")?.as_ptr());
+                    LLVMAddIncoming(
+                        phi,
+                        [fast_val, slow_val].as_mut_ptr(),
+                        [preheader, slow_bb].as_mut_ptr(),
+                        2,
+                    );
+                    return Ok(phi);
                 }
                 _ => {
                     return Err(MirCodegenError::invalid(
@@ -1442,11 +1550,12 @@ impl FunctionEmitter<'_, '_> {
 
     unsafe fn lower_cast(
         &mut self,
-        value: onda_mir::Value,
+        mir_value: onda_mir::Value,
         to: onda_mir::ScalarType,
+        exact_int: bool,
     ) -> Result<LLVMValueRef, MirCodegenError> {
-        let from = self.scalar_type_of_value(value)?;
-        let value = self.lower_value(value)?;
+        let from = self.scalar_type_of_value(mir_value)?;
+        let value = self.lower_value(mir_value)?;
         if from == to {
             return Ok(value);
         }
@@ -1460,29 +1569,41 @@ impl FunctionEmitter<'_, '_> {
                 LLVMBuildFPTrunc(self.builder, value, to_ty, name.as_ptr())
             }
             (from, to) if is_float(from) && is_integer(to) => {
-                let from_suffix = if from == onda_mir::ScalarType::F64 {
-                    "f64"
-                } else {
-                    "f32"
+                let proven_exact = exact_int || {
+                    let bounds = match mir_value {
+                        onda_mir::Value::Constant(c) => onda_mir::FloatBounds::from_scalar(c),
+                        onda_mir::Value::Local(local) => self.ranges.float_local(local),
+                    };
+                    onda_mir::cast_fits_exact_int(bounds, from, to)
                 };
-                let to_suffix = if to == onda_mir::ScalarType::I64 {
-                    "i64"
+                if proven_exact {
+                    LLVMBuildFPToSI(self.builder, value, to_ty, name.as_ptr())
                 } else {
-                    "i32"
-                };
-                let intrinsic_name = format!("llvm.fptosi.sat.{to_suffix}.{from_suffix}");
-                let from_ty = llvm_scalar_type(self.module.context, from);
-                let mut parameter_types = [from_ty];
-                let fn_ty = LLVMFunctionType(to_ty, parameter_types.as_mut_ptr(), 1, 0);
-                let function = ensure_named_function(self.module.module, &intrinsic_name, fn_ty)?;
-                LLVMBuildCall2(
-                    self.builder,
-                    fn_ty,
-                    function,
-                    [value].as_mut_ptr(),
-                    1,
-                    name.as_ptr(),
-                )
+                    let from_suffix = if from == onda_mir::ScalarType::F64 {
+                        "f64"
+                    } else {
+                        "f32"
+                    };
+                    let to_suffix = if to == onda_mir::ScalarType::I64 {
+                        "i64"
+                    } else {
+                        "i32"
+                    };
+                    let intrinsic_name = format!("llvm.fptosi.sat.{to_suffix}.{from_suffix}");
+                    let from_ty = llvm_scalar_type(self.module.context, from);
+                    let mut parameter_types = [from_ty];
+                    let fn_ty = LLVMFunctionType(to_ty, parameter_types.as_mut_ptr(), 1, 0);
+                    let function =
+                        ensure_named_function(self.module.module, &intrinsic_name, fn_ty)?;
+                    LLVMBuildCall2(
+                        self.builder,
+                        fn_ty,
+                        function,
+                        [value].as_mut_ptr(),
+                        1,
+                        name.as_ptr(),
+                    )
+                }
             }
             (from, to) if is_integer(from) && is_float(to) => {
                 LLVMBuildSIToFP(self.builder, value, to_ty, name.as_ptr())
@@ -1558,15 +1679,25 @@ impl FunctionEmitter<'_, '_> {
                 ));
             }
             let scalar_ty = llvm_scalar_type(self.module.context, scalar);
-            let (full_domain, singleton) = match (args[1], args[2]) {
+            let (lo, hi, full_domain, singleton) = match (args[1], args[2]) {
                 (
                     onda_mir::Value::Constant(onda_mir::ScalarValue::I32(lower)),
                     onda_mir::Value::Constant(onda_mir::ScalarValue::I32(upper)),
-                ) => (lower == i32::MIN && upper == i32::MAX, lower == upper),
+                ) => (
+                    i128::from(lower),
+                    i128::from(upper),
+                    lower == i32::MIN && upper == i32::MAX,
+                    lower == upper,
+                ),
                 (
                     onda_mir::Value::Constant(onda_mir::ScalarValue::I64(lower)),
                     onda_mir::Value::Constant(onda_mir::ScalarValue::I64(upper)),
-                ) => (lower == i64::MIN && upper == i64::MAX, lower == upper),
+                ) => (
+                    i128::from(lower),
+                    i128::from(upper),
+                    lower == i64::MIN && upper == i64::MAX,
+                    lower == upper,
+                ),
                 _ => unreachable!("range_wrap bounds were validated as matching constants"),
             };
             if full_domain {
@@ -1574,6 +1705,112 @@ impl FunctionEmitter<'_, '_> {
             }
             if singleton {
                 return Ok(lowered[1]);
+            }
+            let input_range = match args[0] {
+                onda_mir::Value::Constant(onda_mir::ScalarValue::I32(v)) => {
+                    Some((i128::from(v), i128::from(v)))
+                }
+                onda_mir::Value::Constant(onda_mir::ScalarValue::I64(v)) => {
+                    Some((i128::from(v), i128::from(v)))
+                }
+                onda_mir::Value::Local(local) => self
+                    .ranges
+                    .local(local)
+                    .map(|range| (i128::from(range.min()), i128::from(range.max()))),
+                _ => None,
+            };
+            if let Some((min, max)) = input_range {
+                let width = hi - lo + 1;
+                if min >= lo && max <= hi {
+                    return Ok(lowered[0]);
+                }
+                let width_const = LLVMConstInt(scalar_ty, width as u64, 0);
+                if min >= lo && max <= hi + width {
+                    let over = LLVMBuildICmp(
+                        self.builder,
+                        LLVMIntPredicate::LLVMIntSGT,
+                        lowered[0],
+                        lowered[2],
+                        c_name("range_wrap_over")?.as_ptr(),
+                    );
+                    let wrapped = LLVMBuildSub(
+                        self.builder,
+                        lowered[0],
+                        width_const,
+                        c_name("range_wrap_sub")?.as_ptr(),
+                    );
+                    return Ok(LLVMBuildSelect(
+                        self.builder,
+                        over,
+                        wrapped,
+                        lowered[0],
+                        c_name("range_wrap_sel")?.as_ptr(),
+                    ));
+                }
+                if min >= lo - width && max <= hi {
+                    let under = LLVMBuildICmp(
+                        self.builder,
+                        LLVMIntPredicate::LLVMIntSLT,
+                        lowered[0],
+                        lowered[1],
+                        c_name("range_wrap_under")?.as_ptr(),
+                    );
+                    let wrapped = LLVMBuildAdd(
+                        self.builder,
+                        lowered[0],
+                        width_const,
+                        c_name("range_wrap_add")?.as_ptr(),
+                    );
+                    return Ok(LLVMBuildSelect(
+                        self.builder,
+                        under,
+                        wrapped,
+                        lowered[0],
+                        c_name("range_wrap_sel")?.as_ptr(),
+                    ));
+                }
+                if min >= lo - width && max <= hi + width {
+                    let under = LLVMBuildICmp(
+                        self.builder,
+                        LLVMIntPredicate::LLVMIntSLT,
+                        lowered[0],
+                        lowered[1],
+                        c_name("range_wrap_under")?.as_ptr(),
+                    );
+                    let added = LLVMBuildAdd(
+                        self.builder,
+                        lowered[0],
+                        width_const,
+                        c_name("range_wrap_add")?.as_ptr(),
+                    );
+                    let clamped_low = LLVMBuildSelect(
+                        self.builder,
+                        under,
+                        added,
+                        lowered[0],
+                        c_name("range_wrap_sel_low")?.as_ptr(),
+                    );
+                    let over = LLVMBuildICmp(
+                        self.builder,
+                        LLVMIntPredicate::LLVMIntSGT,
+                        clamped_low,
+                        lowered[2],
+                        c_name("range_wrap_over")?.as_ptr(),
+                    );
+                    let subbed = LLVMBuildSub(
+                        self.builder,
+                        clamped_low,
+                        width_const,
+                        c_name("range_wrap_sub")?.as_ptr(),
+                    );
+                    return Ok(LLVMBuildSelect(
+                        self.builder,
+                        over,
+                        subbed,
+                        clamped_low,
+                        c_name("range_wrap_sel_high")?.as_ptr(),
+                    ));
+                }
             }
             // In two's-complement arithmetic, this unsigned distance check is
             // equivalent to `lower <= value && value <= upper`, including
@@ -1718,6 +1955,123 @@ impl FunctionEmitter<'_, '_> {
             onda_mir::ScalarType::I32 | onda_mir::ScalarType::I64
         ) {
             return self.lower_integer_intrinsic(intrinsic, scalar, &mut lowered);
+        }
+        if self.module.fast_math
+            && matches!(
+                intrinsic,
+                onda_mir::Intrinsic::Min | onda_mir::Intrinsic::Max
+            )
+        {
+            let predicate = if intrinsic == onda_mir::Intrinsic::Min {
+                LLVMRealPredicate::LLVMRealOLT
+            } else {
+                LLVMRealPredicate::LLVMRealOGT
+            };
+            let cmp = LLVMBuildFCmp(
+                self.builder,
+                predicate,
+                lowered[0],
+                lowered[1],
+                c_name("fminmax_cmp")?.as_ptr(),
+            );
+            // Omit `ninf` and `reassoc` so explicit `min(FLT_MAX, a - b)`
+            // barriers remain intact while still lowering to a single
+            // hardware `vminss`/`vmaxss`/`fminnm`/`fmaxnm`.
+            let minmax_flags = llvm_sys::LLVMFastMathNoNaNs | llvm_sys::LLVMFastMathNoSignedZeros;
+            LLVMSetFastMathFlags(cmp, minmax_flags);
+            let sel = LLVMBuildSelect(
+                self.builder,
+                cmp,
+                lowered[0],
+                lowered[1],
+                c_name("fminmax_sel")?.as_ptr(),
+            );
+            LLVMSetFastMathFlags(sel, minmax_flags);
+            return Ok(sel);
+        }
+        if intrinsic == onda_mir::Intrinsic::Pow && args.len() == 2 {
+            let const_exp = match args[1] {
+                Value::Constant(onda_mir::ScalarValue::F32(e)) => Some(f64::from(e)),
+                Value::Constant(onda_mir::ScalarValue::F64(e)) => Some(e),
+                _ => None,
+            };
+            if let Some(exp) = const_exp {
+                let x = lowered[0];
+                let ty = LLVMTypeOf(x);
+                let one = LLVMConstReal(ty, 1.0);
+                // Only `2.0` (`x * x`) and `-1.0` (`1.0 / x`) are single-rounding
+                // IEEE-754 exact. Higher integer powers (`3, 4, -2, -3, -4`) can
+                // double-round or underflow prematurely under FTZ, so gate them
+                // on `fast_math`.
+                let built = match exp {
+                    2.0 => {
+                        let x2 = LLVMBuildFMul(self.builder, x, x, c_name("pow2")?.as_ptr());
+                        self.set_fast_math(x2);
+                        Some(x2)
+                    }
+                    -1.0 => {
+                        let inv = LLVMBuildFDiv(self.builder, one, x, c_name("powm1")?.as_ptr());
+                        self.set_fast_math(inv);
+                        Some(inv)
+                    }
+                    3.0 if self.module.fast_math => {
+                        let x2 = LLVMBuildFMul(self.builder, x, x, c_name("pow2")?.as_ptr());
+                        let x3 = LLVMBuildFMul(self.builder, x2, x, c_name("pow3")?.as_ptr());
+                        self.set_fast_math(x2);
+                        self.set_fast_math(x3);
+                        Some(x3)
+                    }
+                    4.0 if self.module.fast_math => {
+                        let x2 = LLVMBuildFMul(self.builder, x, x, c_name("pow2")?.as_ptr());
+                        let x4 = LLVMBuildFMul(self.builder, x2, x2, c_name("pow4")?.as_ptr());
+                        self.set_fast_math(x2);
+                        self.set_fast_math(x4);
+                        Some(x4)
+                    }
+                    -2.0 if self.module.fast_math => {
+                        let x2 = LLVMBuildFMul(self.builder, x, x, c_name("pow2")?.as_ptr());
+                        let inv = LLVMBuildFDiv(self.builder, one, x2, c_name("powm2")?.as_ptr());
+                        self.set_fast_math(x2);
+                        self.set_fast_math(inv);
+                        Some(inv)
+                    }
+                    -3.0 if self.module.fast_math => {
+                        let x2 = LLVMBuildFMul(self.builder, x, x, c_name("pow2")?.as_ptr());
+                        let x3 = LLVMBuildFMul(self.builder, x2, x, c_name("pow3")?.as_ptr());
+                        let inv = LLVMBuildFDiv(self.builder, one, x3, c_name("powm3")?.as_ptr());
+                        self.set_fast_math(x2);
+                        self.set_fast_math(x3);
+                        self.set_fast_math(inv);
+                        Some(inv)
+                    }
+                    -4.0 if self.module.fast_math => {
+                        let x2 = LLVMBuildFMul(self.builder, x, x, c_name("pow2")?.as_ptr());
+                        let x4 = LLVMBuildFMul(self.builder, x2, x2, c_name("pow4")?.as_ptr());
+                        let inv = LLVMBuildFDiv(self.builder, one, x4, c_name("powm4")?.as_ptr());
+                        self.set_fast_math(x2);
+                        self.set_fast_math(x4);
+                        self.set_fast_math(inv);
+                        Some(inv)
+                    }
+                    _ => None,
+                };
+                if let Some(val) = built {
+                    return Ok(val);
+                }
+            }
+        }
+        if self.module.fast_math && scalar == onda_mir::ScalarType::F32 {
+            if let Some(call) = super::inline_math::emit_fast_f32_intrinsic(
+                self.module.context,
+                self.module.module,
+                self.builder,
+                intrinsic,
+                args,
+                &lowered,
+                self.module.target_tuning.has_hw_fma(),
+            )? {
+                return Ok(call);
+            }
         }
         if self.module.vector_math.is_available() {
             if let Some(call) = super::vector_math::emit_call(
@@ -1948,7 +2302,14 @@ impl FunctionEmitter<'_, '_> {
             place = self.project_array(place, index, bounds)?;
         }
         let value = self.lower_value(value)?;
-        self.store(place, value);
+        let store = self.store(place, value);
+        self.mark_place_access(
+            store,
+            &Place {
+                base: onda_mir::PlaceBase::State(descriptor.mirror),
+                projections: Vec::new(),
+            },
+        );
         Ok(())
     }
 
@@ -1970,6 +2331,8 @@ impl FunctionEmitter<'_, '_> {
         self.mark_parallel_access(load);
         if context_field == 1 {
             self.mark_audio_output_access(load);
+        } else {
+            self.mark_audio_input_access(load);
         }
         Ok(load)
     }
@@ -3506,11 +3869,38 @@ impl FunctionEmitter<'_, '_> {
     unsafe fn mark_audio_output_access(&self, instruction: LLVMValueRef) {
         let scopes = self.module.host_alias_scopes;
         LLVMSetMetadata(instruction, scopes.alias_scope_kind, scopes.audio_outputs);
+        LLVMSetMetadata(
+            instruction,
+            scopes.noalias_kind,
+            scopes.audio_outputs_noalias,
+        );
+        LLVMSetMetadata(instruction, scopes.tbaa_kind, scopes.tbaa_host_io);
+    }
+
+    unsafe fn mark_audio_input_access(&self, instruction: LLVMValueRef) {
+        let scopes = self.module.host_alias_scopes;
+        LLVMSetMetadata(instruction, scopes.alias_scope_kind, scopes.audio_inputs);
+        LLVMSetMetadata(
+            instruction,
+            scopes.noalias_kind,
+            scopes.audio_inputs_noalias,
+        );
+        LLVMSetMetadata(instruction, scopes.tbaa_kind, scopes.tbaa_host_io);
     }
 
     unsafe fn mark_external_buffer_access(&self, instruction: LLVMValueRef) {
         let scopes = self.module.host_alias_scopes;
-        LLVMSetMetadata(instruction, scopes.noalias_kind, scopes.buffer_descriptors);
+        LLVMSetMetadata(
+            instruction,
+            scopes.alias_scope_kind,
+            scopes.external_buffers,
+        );
+        LLVMSetMetadata(
+            instruction,
+            scopes.noalias_kind,
+            scopes.external_buffers_noalias,
+        );
+        LLVMSetMetadata(instruction, scopes.tbaa_kind, scopes.tbaa_host_io);
     }
 
     unsafe fn mark_external_buffer_descriptor_access(&self, instruction: LLVMValueRef) {
@@ -3520,11 +3910,22 @@ impl FunctionEmitter<'_, '_> {
             scopes.alias_scope_kind,
             scopes.buffer_descriptors,
         );
-        LLVMSetMetadata(instruction, scopes.noalias_kind, scopes.audio_outputs);
+        LLVMSetMetadata(
+            instruction,
+            scopes.noalias_kind,
+            scopes.buffer_descriptors_noalias,
+        );
+        LLVMSetMetadata(instruction, scopes.tbaa_kind, scopes.tbaa_descriptors);
         LLVMSetMetadata(
             instruction,
             scopes.invariant_group_kind,
             scopes.invariant_group,
         );
     }
+}
+
+fn block_has_top_level_counted_loop(block: &Block) -> bool {
+    block.statements.iter().any(|statement| {
+        matches!(&statement.kind, StatementKind::Loop { body } if onda_mir::counted_loop(body).is_some())
+    })
 }

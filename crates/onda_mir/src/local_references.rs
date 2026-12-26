@@ -37,6 +37,20 @@ pub(crate) fn collect_local_writes(statements: &[Statement], referenced: &mut Ha
     });
 }
 
+/// Counts exhaustive reads (including address-taking places/arguments) and writes per local.
+pub(crate) fn count_local_accesses(block: &Block, local_count: usize) -> (Vec<u32>, Vec<u32>) {
+    let mut reads = vec![0_u32; local_count];
+    let mut writes = vec![0_u32; local_count];
+    read::walk_statements::<true>(&block.statements, &mut |local, access| {
+        let slot = match access {
+            Access::Read => &mut reads[local.index()],
+            Access::Write => &mut writes[local.index()],
+        };
+        *slot = slot.saturating_add(1);
+    });
+    (reads, writes)
+}
+
 /// Reindex local references using a caller-provided mapping. Every referenced
 /// local must have a destination in the mapping.
 pub fn rewrite_block_locals(block: &mut Block, mapping: &[Option<LocalId>]) {

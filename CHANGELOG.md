@@ -5,6 +5,45 @@ All notable changes to Onda are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and Onda follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
+## [0.9.5]
+
+### Changed
+
+- **Settled-parameter specialization (MIR and LLVM)**: Sample loops driven by parameter
+  smoothers, ramps, and error-decay recurrences now branch onto a specialized fast path once
+  parameters have settled, hoisting settled coefficient and trigonometric recalculations out
+  of the inner sample loop while keeping sample-accurate behavior during transitions and
+  preserving signed-zero semantics.
+- **Wavefront SIMD for cascaded IIR filters**: Homogeneous chains of scalar stateful filter
+  stages (such as multi-stage biquads and parametric EQs) are automatically vectorized across
+  stages with diagonal wavefront SIMD and exact prologue/epilogue lane masking. Serial
+  cross-stage and ring-buffer index vectorization that would otherwise introduce false
+  loop-carried dependencies is scalarized cleanly.
+- **Delay-line decoupling and chunked loop distribution**: Pure-history delay rings are
+  linearized or read directly without copies when tap lags permit, and sample loops with
+  mixed recursive and feed-forward stages are distributed into chunked stages behind
+  lightweight runtime alias guards so feed-forward work vectorizes cleanly.
+- **Phasor and recurrence optimizations**: Accelerate affine phasors and loop-invariant
+  `frem` wrapping (including an exact Sterbenz `frem` fast path in strict mode), decouple
+  monotone FTZ/DAZ decay recurrences, apply lookahead to first-order affine and integer LCG
+  recurrences, and reassociate/factor eligible floating-point recurrences under default and
+  fast math.
+- **Proven float-to-integer casts and range clamps (LLVM and Wasm)**: Track outward-rounded
+  floating-point value bounds across MIR (including read-only `init`-computed scratch state)
+  and LLVM IR to emit direct hardware float-to-integer conversions instead of saturating
+  checks whenever casts are proven in range, and fold constant `range_clamp` idioms on both
+  native and WebAssembly backends.
+- **Target-tuned native codegen, math fast paths, and state layout**:
+  - Tune SIMD widths, wavefront widths, and loop cost heuristics to the target ISA (AVX-512,
+    AVX2, SSE2, and ARM64 NEON/SVE) and avoid software `fmaf` calls on non-FMA targets.
+  - Add branchless inline `f32` math kernels with shared `sin`/`cos` range reduction under
+    `--fast-math`, direct `x * x` / `1 / x` lowering for `pow(x, 2)` and `pow(x, -1)` (and
+    small integer power chains under `--fast-math`), and faster branchless hardware-FMA
+    `tanhf` lowering.
+  - Replace quadratic pairwise audio alias checks on wide-channel pointwise loops with an
+    `O(inputs + outputs)` fast path and a cold fallback helper, and group hot scalar state
+    ahead of cache-staggered large delay arrays in native state layout.
+
 ## [0.9.4]
 
 ### Added
@@ -1620,6 +1659,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Rename identifiers that now collide with reserved keywords, especially `in`.
 - Update scripts and documentation that refer to the old flat `examples/` paths.
 
+[0.9.5]: https://github.com/onda-lang/onda/compare/0.9.4...0.9.5
 [0.9.4]: https://github.com/onda-lang/onda/compare/0.9.3...0.9.4
 [0.9.3]: https://github.com/onda-lang/onda/compare/0.9.2...0.9.3
 [0.9.2]: https://github.com/onda-lang/onda/compare/0.9.1...0.9.2

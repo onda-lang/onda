@@ -2211,6 +2211,7 @@ fn rejects_cast_from_a_non_scalar_value() {
             value: Rvalue::Cast {
                 value: Value::Local(LocalId::new(0)),
                 to: ScalarType::F32,
+                exact_int: false,
             },
         },
         source: SourceSpan::UNKNOWN,
@@ -2237,6 +2238,7 @@ fn rejects_casts_between_bool_and_numeric_types() {
             value: Rvalue::Cast {
                 value: Value::Constant(ScalarValue::Bool(true)),
                 to: ScalarType::I32,
+                exact_int: false,
             },
         },
         source: SourceSpan::UNKNOWN,
@@ -3119,4 +3121,65 @@ fn control_mirrors_are_readable_but_only_control_stores_can_mutate_them() {
     assert!(!errors.iter().any(|error| error
         .message
         .contains("control output stores are only valid")));
+}
+
+#[test]
+fn rejects_untrusted_and_invalid_exact_int_cast_proofs() {
+    let mut program = empty_program();
+    program.types.push(Type::Scalar(ScalarType::F32));
+    program.types.push(Type::Scalar(ScalarType::I32));
+    program.functions[1].locals.extend([
+        Local {
+            integer_range: None,
+            name: None,
+            ty: test_type(0),
+        },
+        Local {
+            integer_range: None,
+            name: None,
+            ty: test_type(1),
+        },
+    ]);
+    program.functions[1].body.statements.extend([
+        Statement {
+            kind: StatementKind::Assign {
+                destination: Place::local(LocalId::new(0)),
+                value: Rvalue::Use(Value::Constant(ScalarValue::F32(1.5))),
+            },
+            source: SourceSpan::UNKNOWN,
+        },
+        Statement {
+            kind: StatementKind::Assign {
+                destination: Place::local(LocalId::new(1)),
+                value: Rvalue::Cast {
+                    value: Value::Local(LocalId::new(0)),
+                    to: ScalarType::I32,
+                    exact_int: true,
+                },
+            },
+            source: SourceSpan::UNKNOWN,
+        },
+    ]);
+
+    let errors = super::validate(&program).expect_err("untrusted exact_int cast must fail");
+    assert!(errors
+        .iter()
+        .any(|error| error.message.contains("trusted MIR producer proof")));
+    unsafe { super::validate_with_producer_proofs(&program) }
+        .expect("trusted float-to-int exact_int cast should validate");
+
+    // Non-float-to-int cast with `exact_int: true` must fail even with producer proofs.
+    program.functions[1].body.statements[1].kind = StatementKind::Assign {
+        destination: Place::local(LocalId::new(1)),
+        value: Rvalue::Cast {
+            value: Value::Constant(ScalarValue::I32(1)),
+            to: ScalarType::I32,
+            exact_int: true,
+        },
+    };
+    let bad = unsafe { super::validate_with_producer_proofs(&program) }
+        .expect_err("exact_int on int-to-int cast must fail");
+    assert!(bad.iter().any(|error| error
+        .message
+        .contains("exact_int cast proof requires float-to-integer")));
 }

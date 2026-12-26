@@ -828,10 +828,14 @@ pub enum Rvalue {
         rhs: Value,
     },
     /// Explicit numeric conversion. Float-to-integer conversion saturates to
-    /// the destination range and maps NaN to zero.
+    /// the destination range and maps NaN to zero unless `exact_int` carries a
+    /// trusted producer proof that the input is non-NaN and strictly within
+    /// the representable exact integer range of `to`.
     Cast {
         value: Value,
         to: ScalarType,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact_int: bool,
     },
     Intrinsic {
         intrinsic: Intrinsic,

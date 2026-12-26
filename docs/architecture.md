@@ -355,10 +355,11 @@ scheduling, and reusable proofs in one place while allowing target-specific code
 - `format.rs` — deterministic human-readable dumps for diagnostics and golden tests.
 - `validate.rs` — structural/type validation and explicit trusted-producer provenance for unchecked
   bounds and proven-safe slice-copy overlap.
-- `passes.rs`, `passes/{bounds_proofs,cse,state_promotion,loop_distribution,loop_peeling}.rs` — backend-neutral
-  canonicalization, integer-range-based bounds proofs, conservative scalar CSE, bounded
-  alias-safe scalar-state promotion, dead-value/parameter cleanup, and backend-selected loop
-  distribution and first-iteration peeling with proven remainder-predicate folding.
+- `passes.rs`, `passes/{bounds_proofs,cse,state_promotion,settled_loop,loop_distribution,loop_peeling}.rs` — backend-neutral
+  canonicalization, integer/float-range-based bounds and exact-cast proofs, conservative scalar
+  CSE, bounded alias-safe scalar-state promotion, portable settled-loop versioning, dead-value/parameter
+  cleanup, and backend-selected loop distribution and first-iteration peeling with proven
+  remainder-predicate folding.
 - `json.rs`, `messagepack.rs` — inspectable and compact transports over the same versioned schema.
 - The production contract is documented in the [MIR reference](mir.md).
 
@@ -375,9 +376,14 @@ scheduling, and reusable proofs in one place while allowing target-specific code
 - `aot_artifact.rs` — AOT object metadata/sidecar model, populated from MIR-native layout and
   interface descriptors.
 - `orc_backend.rs`, `orc_backend/` — ORC backend assembly and lowering:
-  - `mir_native.rs`, `mir_native/function_emitter.rs` — production validated-MIR-to-LLVM lowering,
-    function-body emission, ORC JIT, targeted LLVM IR/object emission, ABI layout, and native
-    process/event handles.
+  - `mir_native.rs`, `mir_native/{function_emitter,jit_runtime,pipeline}.rs` — production
+    validated-MIR-to-LLVM lowering, function-body emission, ORC JIT, targeted LLVM IR/object
+    emission, ABI layout, native process/event handles, and multi-stage DSP IR optimization
+    (`settled_loop`, `delay_decouple`, `loop_distribute`, `cascade_wavefront`, `phasor_opt`,
+    `recurrence_reassoc`, `inline_math`, `bounded_fptosi`, and `target_tuning`). Portable MIR
+    `settled_loop` handles source-level fixed-point cones for both Binaryen and LLVM, while LLVM's
+    `settled_loop` skips MIR-tagged `onda.settled_fallback` branches and covers post-inlining/SROA
+    state promotion and fast-math error-decay snapping.
   - `jit_utils.rs`, `llvm_helpers.rs` — target-machine, pass-pipeline, ORC, and LLVM initialization
     support shared by MIR JIT and AOT emission.
 
@@ -652,8 +658,16 @@ browser hosts leave it empty; the plugin supplies its control-input mappings.
   relocatable objects for native and WebAssembly targets and leaves linking to the application;
   Binaryen emits a complete core-Wasm module because browsers expose no linker. Target triples
   select LLVM's platform ABI and object representation without changing the logical Onda ABI.
-- Standard optimized LLVM pass pipeline (`default<O3>`-style) with host-target settings; MIR does not
-  override LLVM's loop or SLP vectorization heuristics.
+- Multi-stage target-aware LLVM optimization pipeline (`default<O3>` with host/target settings)
+  augmented with targeted DSP LLVM IR passes: constant-state promotion and settled-loop versioning,
+  loop distribution / invariant `frem` hoisting / affine phasor elimination, ring/delay-line
+  decoupling, target-aware SLEEF vector math linking, and post-O3 bounded `fptosi`, wavefront
+  cascade vectorization, and recurrence-height minimization. Strict IEEE-754 operations are
+  preserved whenever `--fast-math` / `reassoc` is not authorized. Backend-neutral MIR handles
+  structured-control-flow settled-loop versioning, scratch-buffer loop distribution, and
+  authoritative float-bound / exact-integer-cast proofs (`Cast.exact_int`) shared by both LLVM and
+  Binaryen; LLVM IR passes handle post-inlining / post-SROA scalarized recurrences, hardware SIMD
+  chunking, and target-specific vector math lowering.
 - Hosts own thread floating-point policy. The optional explicit helper establishes x86 FTZ/DAZ or ARM64 FZ on each
   call; runtime execution never changes the host policy implicitly.
 - Compile-time block size per program/instance; no callback-time allocations for compiler-managed DSP state (all setup happens during instance creation/init).

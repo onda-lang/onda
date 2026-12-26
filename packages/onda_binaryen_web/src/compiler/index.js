@@ -1141,7 +1141,7 @@ export class MirCompiler extends MirCompilerLowering {
     }
   }
 
-  compileCast(from, to, value) {
+  compileCast(from, to, value, provenExactInt = false) {
     const source = from === "bool" ? "i32" : from;
     const target = to === "bool" ? "i32" : to;
     if (source === target) return value;
@@ -1157,12 +1157,18 @@ export class MirCompiler extends MirCompilerLowering {
       return this.module.f64.convert_s[source](value);
     }
     if ((source === "f32" || source === "f64") && target === "i32") {
+      if (provenExactInt) {
+        return this.module.i32.trunc_s[source](value);
+      }
       this.module.setFeatures(
         this.module.getFeatures() | binaryen.Features.NontrappingFPToInt,
       );
       return this.module.i32.trunc_s_sat[source](value);
     }
     if ((source === "f32" || source === "f64") && target === "i64") {
+      if (provenExactInt) {
+        return this.module.i64.trunc_s[source](value);
+      }
       this.module.setFeatures(
         this.module.getFeatures() | binaryen.Features.NontrappingFPToInt,
       );
@@ -1287,6 +1293,16 @@ export class MirCompiler extends MirCompilerLowering {
       case "max": return wasm.max(args[0], args[1]);
       case "range_clamp": {
         const arg = (index) => this.compileValue(data.args[index], context);
+        const lo = this.constantFloatValue(data.args[1]);
+        const hi = this.constantFloatValue(data.args[2]);
+        if (lo !== null && hi !== null && lo <= hi) {
+          // Ordered comparisons are false for NaN, so NaN selects `lo` in two selects.
+          return this.module.select(
+            wasm.gt(arg(0), arg(1)),
+            this.module.select(wasm.lt(arg(0), arg(2)), arg(0), arg(2)),
+            arg(1),
+          );
+        }
         return this.module.select(
           wasm.ne(arg(0), arg(0)),
           arg(1),

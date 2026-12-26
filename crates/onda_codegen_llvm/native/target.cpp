@@ -38,3 +38,42 @@ extern "C" unsigned onda_vector_math_features(llvm::TargetMachine *machine) {
     return has(machine, "neon") ? 16 : 0;
   return 0;
 }
+
+extern "C" void onda_target_hardware_profile(llvm::TargetMachine *machine,
+                                             unsigned *simd_reg_count,
+                                             unsigned *gpr_reg_count,
+                                             unsigned *native_simd_bytes,
+                                             unsigned *has_hw_fma) {
+  const auto &triple = machine->getTargetTriple();
+  const auto arch = triple.getArch();
+  if (arch == llvm::Triple::x86_64) {
+    const bool avx512 = has(machine, "avx512f");
+    const bool avx = has(machine, "avx") || has(machine, "avx2");
+    const bool sse2 = has(machine, "sse2");
+    *simd_reg_count = avx512 ? 32 : 16;
+    *gpr_reg_count = has(machine, "egpr") ? 30 : 14;
+    *native_simd_bytes = avx512 ? 64 : (avx ? 32 : (sse2 ? 16 : 0));
+    *has_hw_fma = has(machine, "fma") ? 1 : 0;
+    return;
+  }
+  if (arch == llvm::Triple::aarch64 || arch == llvm::Triple::aarch64_be) {
+    const bool neon = has(machine, "neon");
+    *simd_reg_count = 32;
+    *gpr_reg_count = 28;
+    *native_simd_bytes = neon ? 16 : 0;
+    *has_hw_fma = neon ? 1 : 0;
+    return;
+  }
+  if (arch == llvm::Triple::riscv64) {
+    const bool rvv = has(machine, "v");
+    *simd_reg_count = rvv ? 32 : 16;
+    *gpr_reg_count = 28;
+    *native_simd_bytes = rvv ? 16 : 0;
+    *has_hw_fma = (has(machine, "f") && has(machine, "d")) ? 1 : 0;
+    return;
+  }
+  *simd_reg_count = 16;
+  *gpr_reg_count = 14;
+  *native_simd_bytes = 0;
+  *has_hw_fma = 0;
+}

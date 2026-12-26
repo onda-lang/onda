@@ -1731,9 +1731,9 @@ dependencies = [
 
 [[package]]
 name = "libspa"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2909f3be29d674e7f10604aff18d1bbe1bb03c4cd61c8a8ba19c0b1d162f7d4e"
+checksum = "882f7427e7989dcc9d388b7f05c4630390a1d7696f9ffa469cd4a7a48f0b4c40"
 dependencies = [
  "bitflags 2.11.0",
  "cc",
@@ -1747,9 +1747,9 @@ dependencies = [
 
 [[package]]
 name = "libspa-sys"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69ad52764fca54818486f3cf75afec844d1f1a1568c24dcee25d41b1ab007dda"
+checksum = "3b6e17bdaf63ed0d5e4144022624032b41fd9733112e8c74ac26fc9bf1291924"
 dependencies = [
  "bindgen",
  "cc",
@@ -2246,7 +2246,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "onda_api"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "onda_codegen_llvm",
  "onda_frontend",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "onda_cli"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "embed-resource",
  "hound",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "onda_codegen_llvm"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "cc",
  "llvm-sys",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "onda_compiler_web"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "onda_frontend",
  "onda_lsp",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "onda_cpal"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "cpal",
  "libc",
@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "onda_daemon"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "hound",
  "onda_codegen_llvm",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "onda_examples"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "hound",
  "onda_codegen_llvm",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "onda_frontend"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "pest",
  "pest_derive",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "onda_gpu"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "arboard",
  "onda_run",
@@ -2379,14 +2379,14 @@ dependencies = [
 
 [[package]]
 name = "onda_host_protocol"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "onda_lsp"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "onda_frontend",
  "onda_host_protocol",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "onda_mir"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "onda_processor_abi",
  "rmp-serde",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "onda_processor_abi"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "onda_project"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "hex",
  "hound",
@@ -2428,11 +2428,11 @@ dependencies = [
 
 [[package]]
 name = "onda_realtime"
-version = "0.9.4"
+version = "0.9.5"
 
 [[package]]
 name = "onda_run"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "base64",
  "libc",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "onda_runtime"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "onda_codegen_llvm",
  "onda_frontend",
@@ -2466,11 +2466,11 @@ dependencies = [
 
 [[package]]
 name = "onda_scope"
-version = "0.9.4"
+version = "0.9.5"
 
 [[package]]
 name = "onda_semantics"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "onda_frontend",
  "onda_mir",
@@ -2479,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "onda_ui"
-version = "0.9.4"
+version = "0.9.5"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -2676,9 +2676,9 @@ dependencies = [
 
 [[package]]
 name = "pipewire"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8585aba8a52ad74ccc633b8e293c1dc4277976bd5d510b925533f34fd6685f38"
+checksum = "bde71084c4e25959d68f1ea54daa75e5ecdb338e5caf0b5510143b79baa32d5c"
 dependencies = [
  "bitflags 2.11.0",
  "libc",
@@ -2690,9 +2690,9 @@ dependencies = [
 
 [[package]]
 name = "pipewire-sys"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2089f245b548723e60325773c27f586b7a2372c79ea941b246cd0d654706adc"
+checksum = "9ce653f53e63e5b93853218092ee9a8906a5d082c92f3f1db26316955dd63ce0"
 dependencies = [
  "bindgen",
  "libspa-sys",
