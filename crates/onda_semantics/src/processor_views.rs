@@ -729,6 +729,25 @@ impl ProcessorViewCatalog {
             .get(crate::compile_context::lowered_function_origin(function))
             .map(Vec::as_slice)
     }
+
+    /// Returns the ordered parameter names supplying all declared buffer resources
+    /// of `owner` in `function`, or `None` when `owner` has no buffers or `function`
+    /// does not lexically carry every buffer of `owner`.
+    pub fn lexical_owner_resources(&self, function: &str, owner: &str) -> Option<Vec<&str>> {
+        let fields = self.owner_resources.get(owner)?;
+        if fields.is_empty() {
+            return None;
+        }
+        let resources = self.lexical_resources(function)?;
+        let mut parameters = vec![None; fields.len()];
+        for resource in resources
+            .iter()
+            .filter(|resource| resource.owner_struct == owner)
+        {
+            *parameters.get_mut(resource.resource_index)? = Some(resource.parameter.as_str());
+        }
+        parameters.into_iter().collect()
+    }
     pub(crate) fn register_operation_uses(&mut self, functions: &[crate::TypedFunction]) {
         self.function_operation_uses.clear();
         self.function_callees.clear();
