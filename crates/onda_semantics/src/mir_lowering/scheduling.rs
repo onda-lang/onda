@@ -307,6 +307,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: in_range,
                 then_block: iteration_body,
                 else_block: finished,
+                settled_fallback: false,
             },
             location.clone(),
         );
@@ -489,6 +490,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: begin,
                 then_block: block_pre_body,
                 else_block: MirBlock::default(),
+                settled_fallback: false,
             },
             process_location.clone(),
         );
@@ -575,6 +577,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: frame_in_range,
                 then_block: sample_block,
                 else_block: finished,
+                settled_fallback: false,
             },
             process_location.clone(),
         );
@@ -618,6 +621,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: end,
                 then_block: block_post_body,
                 else_block: MirBlock::default(),
+                settled_fallback: false,
             },
             process_location.clone(),
         );

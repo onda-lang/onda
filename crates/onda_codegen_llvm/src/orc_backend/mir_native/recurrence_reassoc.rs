@@ -26,7 +26,11 @@ use super::settled_loop::{
     phi_incoming_for, SimpleLoop,
 };
 
-use super::llvm_ir_utils::{is_process_function, is_scalar_fp_ty, single_inst_user};
+use super::llvm_ir_utils::{
+    abi_byte_size, emit_lifetime_marker, get_fast_math_flags, is_process_function, is_scalar_fp_ty,
+    single_inst_user,
+};
+use super::target_tuning::TargetTuning;
 
 const SIM_ITERS: usize = 4;
 
@@ -55,7 +59,7 @@ unsafe fn is_reassoc_add_sub(inst: LLVMValueRef, bb: LLVMBasicBlockRef) -> bool 
     if op != LLVMOpcode::LLVMFAdd && op != LLVMOpcode::LLVMFSub {
         return false;
     }
-    is_scalar_fp_ty(LLVMTypeOf(inst))
+    is_fp_or_fp_vec_ty(LLVMTypeOf(inst))
         && (LLVMGetFastMathFlags(inst) & LLVMFastMathAllowReassoc) != 0
 }
 
@@ -248,7 +252,7 @@ unsafe fn split_factor_by_arrival(
         return None;
     }
     if is_defined_in_loop(val, &lp.block_set) {
-        let one = LLVMConstReal(ty, 1.0);
+        let one = const_fp_splat(ty, 1.0);
         return Some((val, one, neg));
     }
     None
@@ -272,6 +276,7 @@ unsafe fn reassociate_loop_block(context: LLVMContextRef, lp: &SimpleLoop) -> bo
     let builder = LLVMCreateBuilderInContext(context);
     let pre_builder = LLVMCreateBuilderInContext(context);
     let mut changed = false;
+    let mut height_minimized_spines: Vec<LLVMValueRef> = Vec::new();
 
     for root in roots {
         if !is_reassoc_add_sub(root, bb) {
@@ -461,6 +466,7 @@ unsafe fn reassociate_loop_block(context: LLVMContextRef, lp: &SimpleLoop) -> bo
         LLVMPositionBuilderBefore(builder, root);
         let mut acc = indexed[0].3;
         let mut acc_neg = indexed[0].4;
+        let freeze_spine = max_t > min_t;
         for &(_, _, _, term, term_neg) in &indexed[1..] {
             let (next_acc, next_neg) = match (acc_neg, term_neg) {
                 (false, false) => {
@@ -484,6 +490,9 @@ unsafe fn reassociate_loop_block(context: LLVMContextRef, lp: &SimpleLoop) -> bo
                     (v, true)
                 }
             };
+            if freeze_spine {
+                height_minimized_spines.push(next_acc);
+            }
             acc = next_acc;
             acc_neg = next_neg;
         }
@@ -509,6 +518,53 @@ unsafe fn reassociate_loop_block(context: LLVMContextRef, lp: &SimpleLoop) -> bo
     LLVMDisposeBuilder(pre_builder);
     LLVMDisposeBuilder(builder);
     changed |= decouple_coupled_state_updates(context, lp);
+    // Clear `reassoc` (while preserving `contract`, `nsz`, etc.) on the emitted
+    // height-minimal spine instructions so SelectionDAG's `DAGCombiner` cannot
+    // re-serialize the tree into a deep FMA chain rooted at the late recurrence
+    // leaf (e.g. unrolled 8-channel vector biquads). Because LLVM's C API
+    // `LLVMSetFastMathFlags` ORs flags onto an instruction rather than clearing
+    // them, rebuild each live spine `fadd`/`fsub` with `reassoc` cleared.
+    if !height_minimized_spines.is_empty() {
+        let mut live_in_bb: HashSet<LLVMValueRef> = HashSet::new();
+        let mut scan = LLVMGetFirstInstruction(bb);
+        while !scan.is_null() {
+            live_in_bb.insert(scan);
+            scan = LLVMGetNextInstruction(scan);
+        }
+        let strip_builder = LLVMCreateBuilderInContext(context);
+        for node in height_minimized_spines {
+            if !live_in_bb.contains(&node) {
+                continue;
+            }
+            let fmf = LLVMGetFastMathFlags(node);
+            if (fmf & LLVMFastMathAllowReassoc) == 0 {
+                continue;
+            }
+            let op = LLVMGetInstructionOpcode(node);
+            if op != LLVMOpcode::LLVMFAdd && op != LLVMOpcode::LLVMFSub {
+                continue;
+            }
+            LLVMPositionBuilderBefore(strip_builder, node);
+            LLVMSetCurrentDebugLocation2(
+                strip_builder,
+                llvm_sys::debuginfo::LLVMInstructionGetDebugLoc(node),
+            );
+            let lhs = LLVMGetOperand(node, 0);
+            let rhs = LLVMGetOperand(node, 1);
+            let repl = if op == LLVMOpcode::LLVMFAdd {
+                LLVMBuildFAdd(strip_builder, lhs, rhs, c"rec.add".as_ptr())
+            } else {
+                LLVMBuildFSub(strip_builder, lhs, rhs, c"rec.sub".as_ptr())
+            };
+            let new_fmf = fmf & !LLVMFastMathAllowReassoc;
+            if new_fmf != 0 {
+                LLVMSetFastMathFlags(repl, new_fmf);
+            }
+            LLVMReplaceAllUsesWith(node, repl);
+            LLVMInstructionEraseFromParent(node);
+        }
+        LLVMDisposeBuilder(strip_builder);
+    }
     changed
 }
 
@@ -605,7 +661,7 @@ unsafe fn decouple_coupled_state_updates(context: LLVMContextRef, lp: &SimpleLoo
                 & LLVMGetFastMathFlags(sub_inst)
                 & LLVMGetFastMathFlags(mul_val);
             let ty = LLVMTypeOf(inst);
-            let one = LLVMConstReal(ty, 1.0);
+            let one = const_fp_splat(ty, 1.0);
             LLVMPositionBuilderBefore(builder, inst);
             let cb = if !pre_term.is_null() && !is_defined_in_loop(coeff, &lp.block_set) {
                 LLVMPositionBuilderBefore(pre_builder, pre_term);
@@ -686,6 +742,7 @@ unsafe fn decouple_coupled_state_updates(context: LLVMContextRef, lp: &SimpleLoo
 unsafe fn collect_fadd_leaves_with_lanes(
     val: LLVMValueRef,
     lane: Option<u32>,
+    is_root: bool,
     bb: LLVMBasicBlockRef,
     leaves: &mut Vec<(LLVMValueRef, Option<u32>)>,
     fmf_acc: &mut u32,
@@ -703,24 +760,28 @@ unsafe fn collect_fadd_leaves_with_lanes(
     match LLVMGetInstructionOpcode(inst) {
         LLVMOpcode::LLVMFAdd => {
             let fmf = LLVMGetFastMathFlags(inst);
-            if (fmf & LLVMFastMathAllowReassoc) != 0 {
+            let op0 = LLVMGetOperand(inst, 0);
+            let op1 = LLVMGetOperand(inst, 1);
+            // Do not expand shared multi-use scalar sums (such as FDN Hadamard
+            // butterfly sub-sums `a = lp0 + lp1`, `c = lp2 + lp3` reused by
+            // `a - c`), and only expand vector `fadd`s that are part of an
+            // in-block shuffle-reduction tree (not arbitrary vector data sums
+            // whose lanes are still needed elsewhere).
+            let can_expand = if lane.is_none() {
+                is_root || single_inst_user(inst).is_some()
+            } else {
+                let is_shuf = |v: LLVMValueRef| {
+                    let vi = LLVMIsAInstruction(v);
+                    !vi.is_null()
+                        && LLVMGetInstructionParent(vi) == bb
+                        && LLVMGetInstructionOpcode(vi) == LLVMOpcode::LLVMShuffleVector
+                };
+                is_shuf(op0) || is_shuf(op1)
+            };
+            if (fmf & LLVMFastMathAllowReassoc) != 0 && can_expand {
                 *fmf_acc &= fmf;
-                collect_fadd_leaves_with_lanes(
-                    LLVMGetOperand(inst, 0),
-                    lane,
-                    bb,
-                    leaves,
-                    fmf_acc,
-                    depth - 1,
-                );
-                collect_fadd_leaves_with_lanes(
-                    LLVMGetOperand(inst, 1),
-                    lane,
-                    bb,
-                    leaves,
-                    fmf_acc,
-                    depth - 1,
-                );
+                collect_fadd_leaves_with_lanes(op0, lane, false, bb, leaves, fmf_acc, depth - 1);
+                collect_fadd_leaves_with_lanes(op1, lane, false, bb, leaves, fmf_acc, depth - 1);
                 return;
             }
         }
@@ -731,6 +792,7 @@ unsafe fn collect_fadd_leaves_with_lanes(
                 collect_fadd_leaves_with_lanes(
                     LLVMGetOperand(inst, 0),
                     Some(l),
+                    false,
                     bb,
                     leaves,
                     fmf_acc,
@@ -751,6 +813,7 @@ unsafe fn collect_fadd_leaves_with_lanes(
                             collect_fadd_leaves_with_lanes(
                                 v0,
                                 Some(src_l as u32),
+                                false,
                                 bb,
                                 leaves,
                                 fmf_acc,
@@ -763,6 +826,7 @@ unsafe fn collect_fadd_leaves_with_lanes(
                             collect_fadd_leaves_with_lanes(
                                 v1,
                                 Some((src_l - w0) as u32),
+                                false,
                                 bb,
                                 leaves,
                                 fmf_acc,
@@ -826,7 +890,7 @@ unsafe fn collapse_vector_fadd_reductions(context: LLVMContextRef, lp: &SimpleLo
     for root in roots {
         let mut leaves: Vec<(LLVMValueRef, Option<u32>)> = Vec::new();
         let mut fmf = LLVMGetFastMathFlags(root);
-        collect_fadd_leaves_with_lanes(root, None, bb, &mut leaves, &mut fmf, 96);
+        collect_fadd_leaves_with_lanes(root, None, true, bb, &mut leaves, &mut fmf, 96);
         if leaves.len() < 8 {
             continue;
         }
@@ -1007,11 +1071,17 @@ unsafe fn match_first_order_step(
     if inst.is_null() || LLVMGetInstructionParent(inst) != bb {
         return None;
     }
-    let fmf = LLVMGetFastMathFlags(inst);
-    if (fmf & LLVMFastMathAllowReassoc) == 0 || !is_fp_or_fp_vec_ty(LLVMTypeOf(inst)) {
+    let op = LLVMGetInstructionOpcode(inst);
+    if !matches!(op, LLVMOpcode::LLVMFAdd | LLVMOpcode::LLVMCall)
+        || !is_fp_or_fp_vec_ty(LLVMTypeOf(inst))
+    {
         return None;
     }
-    match LLVMGetInstructionOpcode(inst) {
+    let fmf = get_fast_math_flags(inst);
+    if (fmf & LLVMFastMathAllowReassoc) == 0 {
+        return None;
+    }
+    match op {
         LLVMOpcode::LLVMFAdd => {
             let a = LLVMGetOperand(inst, 0);
             let b = LLVMGetOperand(inst, 1);
@@ -1529,9 +1599,16 @@ unsafe fn decouple_ftz_recurrences_in_loop(
         {
             continue;
         }
-        let Some(fabs_inst) = is_monotone_ftz_select(back_inst, mul, bb) else {
+        let Some((fabs_inst, fcmp_cond)) = is_monotone_ftz_select(back_inst, mul, bb) else {
             continue;
         };
+        // `fabs(mul)` must be consumed solely by the FTZ `fcmp` condition;
+        // otherwise another observer (e.g. an envelope meter `out1 = abs(next)`)
+        // would observe decaying nonzero magnitudes after `back_inst` would have
+        // flushed `phi` to `0.0`.
+        if single_inst_user(fabs_inst) != Some(fcmp_cond) {
+            continue;
+        }
         // Every use of `mul` must be either `back_inst` (`select`) or the `llvm.fabs`
         // feeding `back_inst`'s condition; otherwise another observer of `mul` would
         // see nonzero un-zeroed values after `back_inst` would have flushed `phi` to 0.
@@ -1615,7 +1692,7 @@ unsafe fn is_monotone_ftz_select(
     sel: LLVMValueRef,
     mul: LLVMValueRef,
     bb: LLVMBasicBlockRef,
-) -> Option<LLVMValueRef> {
+) -> Option<(LLVMValueRef, LLVMValueRef)> {
     let cond = LLVMIsAInstruction(LLVMGetOperand(sel, 0));
     if cond.is_null()
         || LLVMGetInstructionParent(cond) != bb
@@ -1676,17 +1753,27 @@ unsafe fn is_monotone_ftz_select(
             _ => false,
         }
     };
-    ok.then_some(fabs_inst)
+    ok.then_some((fabs_inst, cond))
 }
 
 /// Decouple monotone contracting FTZ clamps out of 1-pole recurrences across
-/// `onda_process*` loops (both strict IEEE-754 and `--fast-math`).
+/// `onda_process*` loops.
+///
+/// Outside `--fast-math`, gated to `block_size <= 4096` (and constant loop trip
+/// counts `<= 4096`) so offline large-block rendering on non-FTZ x86-64 hosts
+/// cannot trap an un-flushed decay PHI in subnormal microcode assists for tens
+/// of thousands of iterations.
 pub(super) unsafe fn decouple_monotone_ftz_recurrences(
     module: LLVMModuleRef,
     opt_level: LLVMCodeGenOptLevel,
+    block_size: u32,
+    fast_math: bool,
     unit_interval_state_offsets: &HashSet<i64>,
 ) -> bool {
-    if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone {
+    const MAX_STRICT_FTZ_DECOUPLE_TRIPS: u64 = 4096;
+    if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone
+        || (!fast_math && u64::from(block_size) > MAX_STRICT_FTZ_DECOUPLE_TRIPS)
+    {
         return false;
     }
     let mut changed = false;
@@ -1701,6 +1788,13 @@ pub(super) unsafe fn decouple_monotone_ftz_recurrences(
             let loops = find_innermost_loops(function);
             for lp in loops {
                 if lp.blocks.len() == 1 && lp.header == lp.latch {
+                    if !fast_math
+                        && super::loop_distribute::match_canonical_iv(&lp)
+                            .and_then(|iv| iv.const_trip_count())
+                            .is_some_and(|tc| tc > MAX_STRICT_FTZ_DECOUPLE_TRIPS)
+                    {
+                        continue;
+                    }
                     changed |= decouple_ftz_recurrences_in_loop(
                         &lp,
                         state_param,
@@ -1714,11 +1808,155 @@ pub(super) unsafe fn decouple_monotone_ftz_recurrences(
     changed
 }
 
-/// Reassociate `reassoc`-flagged scalar FP sums inside innermost single-block
-/// loops of `onda_process*` functions to minimize recurrence latency.
+/// On AVX2/AVX-512 x86-64, strict (non-`reassoc`) sequential scalar `fadd`
+/// reductions that extract all `W >= 8` lanes of one or more `<W x T>` vectors
+/// emit 7+ Port-5 shuffles (`vmovshdup`/`vshufpd`/`vshufps`/`vextractf128`) per
+/// vector, saturating the single shuffle port beyond the FP-add port optimum.
+/// Storing each fully-extracted reduction vector to an aligned stack scratch
+/// slot and reloading each lane lets x86 fold the loads directly into memory-
+/// operand `vaddss`/`vaddsd` with zero Port-5 shuffles while preserving exact
+/// IEEE-754 left-to-right addition order.
+unsafe fn spill_wide_strict_vec_reductions(
+    context: LLVMContextRef,
+    module: LLVMModuleRef,
+    function: LLVMValueRef,
+    lp: &SimpleLoop,
+    tuning: TargetTuning,
+) -> bool {
+    if !tuning.prefers_memory_folded_strict_vec_reduction() {
+        return false;
+    }
+    let bb = lp.header;
+    let mut vec_extracts: HashMap<LLVMValueRef, Vec<(u32, LLVMValueRef)>> = HashMap::new();
+    let mut vec_order: Vec<LLVMValueRef> = Vec::new();
+    let mut inst = LLVMGetFirstInstruction(bb);
+    while !inst.is_null() {
+        if LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMExtractElement
+            && is_scalar_fp_ty(LLVMTypeOf(inst))
+        {
+            let vec_val = LLVMGetOperand(inst, 0);
+            let vec_ty = LLVMTypeOf(vec_val);
+            let idx_val = LLVMGetOperand(inst, 1);
+            if LLVMGetTypeKind(vec_ty) == LLVMTypeKind::LLVMVectorTypeKind
+                && LLVMGetVectorSize(vec_ty) >= 8
+                && LLVMGetVectorSize(vec_ty).is_power_of_two()
+                && !LLVMIsAConstantInt(idx_val).is_null()
+            {
+                if let Some(user) = single_inst_user(inst) {
+                    if LLVMGetInstructionParent(user) == bb
+                        && LLVMGetInstructionOpcode(user) == LLVMOpcode::LLVMFAdd
+                        && (LLVMGetFastMathFlags(user) & LLVMFastMathAllowReassoc) == 0
+                    {
+                        let lane = LLVMConstIntGetZExtValue(idx_val) as u32;
+                        let entry = vec_extracts.entry(vec_val).or_insert_with(|| {
+                            vec_order.push(vec_val);
+                            Vec::new()
+                        });
+                        entry.push((lane, inst));
+                    }
+                }
+            }
+        }
+        inst = LLVMGetNextInstruction(inst);
+    }
+
+    let mut targets: Vec<(LLVMValueRef, Vec<(u32, LLVMValueRef)>)> = Vec::new();
+    let mut total_strict_lanes = 0usize;
+    for vec_val in vec_order {
+        let Some(exts) = vec_extracts.remove(&vec_val) else {
+            continue;
+        };
+        let w = LLVMGetVectorSize(LLVMTypeOf(vec_val)) as usize;
+        let mut seen = vec![false; w];
+        for &(lane, _) in &exts {
+            if (lane as usize) < w {
+                seen[lane as usize] = true;
+            }
+        }
+        if seen.iter().all(|&s| s) {
+            total_strict_lanes += w;
+            targets.push((vec_val, exts));
+        }
+    }
+    // Only engage when strict cross-lane extracts reach >= 16 lanes (e.g.
+    // two `<8 x float>` voice banks), where 14+ Port-5 shuffles exceed the
+    // FP-add execution-port throughput bound.
+    if total_strict_lanes < 16 {
+        return false;
+    }
+
+    let entry_bb = LLVMGetEntryBasicBlock(function);
+    let eb = LLVMCreateBuilderInContext(context);
+    let b = LLVMCreateBuilderInContext(context);
+    let i32_ty = LLVMInt32TypeInContext(context);
+    let align = tuning.chunk_buffer_align();
+    let mut changed = false;
+
+    for (vec_val, exts) in targets {
+        let vec_ty = LLVMTypeOf(vec_val);
+        let elem_ty = LLVMGetElementType(vec_ty);
+        let w = LLVMGetVectorSize(vec_ty);
+        let elem_align = if LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMDoubleTypeKind {
+            8
+        } else {
+            4
+        };
+        let dl = llvm_sys::target::LLVMGetModuleDataLayout(module);
+        let arr_ty = LLVMArrayType2(elem_ty, u64::from(w));
+        let arr_bytes = abi_byte_size(dl, arr_ty).unwrap_or(0);
+
+        LLVMPositionBuilderBefore(eb, LLVMGetFirstInstruction(entry_bb));
+        let slot = LLVMBuildAlloca(eb, arr_ty, c"sred.buf".as_ptr());
+        LLVMSetAlignment(slot, align);
+
+        // Insert `store <W x T> vec_val, ptr slot` right before the earliest
+        // extract in `bb` (which is guaranteed to be dominated by `vec_val`).
+        let first_ext = exts[0].1;
+        LLVMPositionBuilderBefore(b, first_ext);
+        emit_lifetime_marker(context, module, b, slot, arr_bytes, true);
+        let st = LLVMBuildStore(b, vec_val, slot);
+        LLVMSetAlignment(st, align);
+
+        let mut last_load = st;
+        for (lane, ext) in exts {
+            LLVMPositionBuilderBefore(b, ext);
+            let mut indices = [
+                LLVMConstInt(i32_ty, 0, 0),
+                LLVMConstInt(i32_ty, u64::from(lane), 0),
+            ];
+            let gep = LLVMBuildInBoundsGEP2(
+                b,
+                arr_ty,
+                slot,
+                indices.as_mut_ptr(),
+                2,
+                c"sred.gep".as_ptr(),
+            );
+            let ld = LLVMBuildLoad2(b, elem_ty, gep, c"sred.ld".as_ptr());
+            LLVMSetAlignment(ld, elem_align);
+            LLVMReplaceAllUsesWith(ext, ld);
+            LLVMInstructionEraseFromParent(ext);
+            last_load = ld;
+        }
+        let after_last = LLVMGetNextInstruction(last_load);
+        if !after_last.is_null() {
+            LLVMPositionBuilderBefore(b, after_last);
+            emit_lifetime_marker(context, module, b, slot, arr_bytes, false);
+        }
+        changed = true;
+    }
+
+    LLVMDisposeBuilder(b);
+    LLVMDisposeBuilder(eb);
+    changed
+}
+
+/// Reassociate `reassoc`-flagged scalar and vector FP sums inside innermost
+/// single-block loops of `onda_process*` functions to minimize recurrence latency.
 pub(super) unsafe fn minimize_recurrence_height(
     module: LLVMModuleRef,
     opt_level: LLVMCodeGenOptLevel,
+    tuning: TargetTuning,
 ) -> bool {
     if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone {
         return false;
@@ -1732,6 +1970,8 @@ pub(super) unsafe fn minimize_recurrence_height(
             for lp in loops {
                 if lp.blocks.len() == 1 && lp.header == lp.latch {
                     changed |= collapse_vector_fadd_reductions(context, &lp);
+                    changed |=
+                        spill_wide_strict_vec_reductions(context, module, function, &lp, tuning);
                     changed |= lookahead_affine_int_recurrences(context, &lp);
                     changed |= reassociate_loop_block(context, &lp);
                     changed |= lookahead_first_order_recurrences(context, &lp);
@@ -1919,6 +2159,8 @@ mod tests {
                 let changed = decouple_monotone_ftz_recurrences(
                     module,
                     LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
+                    512,
+                    false,
                     &unit_offsets,
                 );
                 assert_eq!(
@@ -1938,6 +2180,121 @@ mod tests {
                 build_and_run(c"onda_process"),
                 "onda_process with unit-interval state offset 0 should still decouple"
             );
+        }
+    }
+
+    #[test]
+    fn match_first_order_step_rejects_non_fp_math_operator_users() {
+        // Regression: `lookahead_first_order_recurrences` inspects arbitrary
+        // in-block users of a float header PHI (e.g. `store`, `fptosi`, `bitcast`,
+        // integer-returning `call`). `match_first_order_step` must check opcode /
+        // `FPMathOperator` status before querying `LLVMGetFastMathFlags`.
+        unsafe {
+            let ctx = LLVMContextCreate();
+            let module = LLVMModuleCreateWithNameInContext(c"step_non_fpmath".as_ptr(), ctx);
+            let f32_ty = LLVMFloatTypeInContext(ctx);
+            let i32_ty = LLVMInt32TypeInContext(ctx);
+            let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
+            let void_ty = LLVMVoidTypeInContext(ctx);
+
+            let mut ext_params = [f32_ty];
+            let ext_ty = LLVMFunctionType(i32_ty, ext_params.as_mut_ptr(), 1, 0);
+            let ext_fn = LLVMAddFunction(module, c"ext_i32".as_ptr(), ext_ty);
+
+            let mut params = [ptr_ty, ptr_ty, ptr_ty, i32_ty];
+            let fn_ty = LLVMFunctionType(void_ty, params.as_mut_ptr(), 4, 0);
+            let func = LLVMAddFunction(module, c"onda_process".as_ptr(), fn_ty);
+
+            let pre = LLVMAppendBasicBlockInContext(ctx, func, c"pre".as_ptr());
+            let body = LLVMAppendBasicBlockInContext(ctx, func, c"body".as_ptr());
+            let exit = LLVMAppendBasicBlockInContext(ctx, func, c"exit".as_ptr());
+            let b = LLVMCreateBuilderInContext(ctx);
+
+            LLVMPositionBuilderAtEnd(b, pre);
+            LLVMBuildBr(b, body);
+
+            LLVMPositionBuilderAtEnd(b, body);
+            let iv = LLVMBuildPhi(b, i32_ty, c"iv".as_ptr());
+            let y = LLVMBuildPhi(b, f32_ty, c"y".as_ptr());
+
+            let st = LLVMBuildStore(b, y, LLVMGetParam(func, 1));
+            let f2i = LLVMBuildFPToSI(b, y, i32_ty, c"f2i".as_ptr());
+            let bc = LLVMBuildBitCast(b, y, i32_ty, c"bc".as_ptr());
+            let mut call_args = [y];
+            let i32_call = LLVMBuildCall2(
+                b,
+                ext_ty,
+                ext_fn,
+                call_args.as_mut_ptr(),
+                1,
+                c"icall".as_ptr(),
+            );
+            let mixed_i = LLVMBuildAdd(
+                b,
+                LLVMBuildAdd(b, f2i, bc, c"s0".as_ptr()),
+                i32_call,
+                c"s1".as_ptr(),
+            );
+            LLVMBuildStore(b, mixed_i, LLVMGetParam(func, 2));
+
+            let x = LLVMBuildLoad2(b, f32_ty, LLVMGetParam(func, 0), c"x".as_ptr());
+            let m0 = LLVMBuildFMul(b, y, LLVMConstReal(f32_ty, 0.5), c"m0".as_ptr());
+            LLVMSetFastMathFlags(m0, LLVMFastMathAllowReassoc);
+            let y1 = LLVMBuildFAdd(b, m0, x, c"y1".as_ptr());
+            LLVMSetFastMathFlags(y1, LLVMFastMathAllowReassoc);
+            let m1 = LLVMBuildFMul(b, y1, LLVMConstReal(f32_ty, 0.5), c"m1".as_ptr());
+            LLVMSetFastMathFlags(m1, LLVMFastMathAllowReassoc);
+            let y2 = LLVMBuildFAdd(b, m1, x, c"y2".as_ptr());
+            LLVMSetFastMathFlags(y2, LLVMFastMathAllowReassoc);
+
+            let iv_n = LLVMBuildAdd(b, iv, LLVMConstInt(i32_ty, 1, 0), c"iv.n".as_ptr());
+            let cmp = LLVMBuildICmp(
+                b,
+                LLVMIntPredicate::LLVMIntSLT,
+                iv_n,
+                LLVMGetParam(func, 3),
+                c"cmp".as_ptr(),
+            );
+            LLVMBuildCondBr(b, cmp, body, exit);
+
+            let mut bbs = [pre, body];
+            let mut iv_vs = [LLVMConstInt(i32_ty, 0, 0), iv_n];
+            LLVMAddIncoming(iv, iv_vs.as_mut_ptr(), bbs.as_mut_ptr(), 2);
+            let mut y_vs = [LLVMConstReal(f32_ty, 0.0), y2];
+            LLVMAddIncoming(y, y_vs.as_mut_ptr(), bbs.as_mut_ptr(), 2);
+
+            LLVMPositionBuilderAtEnd(b, exit);
+            LLVMBuildRetVoid(b);
+            LLVMDisposeBuilder(b);
+
+            assert_eq!(
+                LLVMVerifyFunction(func, LLVMVerifierFailureAction::LLVMReturnStatusAction),
+                0
+            );
+            for non_fpmath in [st, f2i, bc, i32_call] {
+                assert_eq!(LLVMCanValueUseFastMathFlags(non_fpmath), 0);
+                assert!(
+                    match_first_order_step(non_fpmath, y, body).is_none(),
+                    "non-FPMathOperator user must return None cleanly"
+                );
+            }
+            assert!(
+                match_first_order_step(y1, y, body).is_some(),
+                "positive control: valid reassoc first-order step should match"
+            );
+
+            // Also run `lookahead_first_order_recurrences` directly over the loop
+            // containing those non-FPMathOperator users of `y`.
+            let loops = find_innermost_loops(func);
+            assert_eq!(loops.len(), 1);
+            let _ = lookahead_first_order_recurrences(ctx, &loops[0]);
+            assert_eq!(
+                LLVMVerifyFunction(func, LLVMVerifierFailureAction::LLVMReturnStatusAction),
+                0
+            );
+
+            LLVMDisposeModule(module);
+            LLVMContextDispose(ctx);
         }
     }
 }

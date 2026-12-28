@@ -7,18 +7,21 @@ use llvm_sys::core::*;
 use llvm_sys::prelude::*;
 use llvm_sys::{LLVMOpcode, LLVMTypeKind};
 
-use super::super::llvm_ir_utils::state_array_byte_range;
+use super::super::llvm_ir_utils::{
+    abi_byte_size, module_data_layout_from_param, state_array_byte_range,
+};
 use super::cfg::{
     fn_name, header_phis, is_defined_in_loop, is_volatile_or_atomic, phi_incoming_for,
     redirect_terminator_target, replace_phi_incoming_edge, SimpleLoop,
 };
 
 /// Resolve `ptr` as constant byte offset from `state_param` via constant-offset
-/// `getelementptr` instructions.
+/// `getelementptr` instructions, using the module's DataLayout ABI element stride.
 pub(in super::super) unsafe fn constant_state_offset(
     ptr: LLVMValueRef,
     state_param: LLVMValueRef,
 ) -> Option<i64> {
+    let dl = module_data_layout_from_param(state_param);
     let mut cur = ptr;
     let mut total: i64 = 0;
     for _ in 0..16 {
@@ -37,11 +40,22 @@ pub(in super::super) unsafe fn constant_state_offset(
             return None;
         }
         let elem_ty = LLVMGetGEPSourceElementType(inst);
-        let elem_size: i64 = match LLVMGetTypeKind(elem_ty) {
-            LLVMTypeKind::LLVMIntegerTypeKind => (i64::from(LLVMGetIntTypeWidth(elem_ty)) + 7) / 8,
-            LLVMTypeKind::LLVMFloatTypeKind => 4,
-            LLVMTypeKind::LLVMDoubleTypeKind => 8,
-            _ => return None,
+        let elem_size: i64 = if !dl.is_null() {
+            i64::try_from(abi_byte_size(dl, elem_ty)?).ok()?
+        } else {
+            match LLVMGetTypeKind(elem_ty) {
+                LLVMTypeKind::LLVMIntegerTypeKind => {
+                    let w = LLVMGetIntTypeWidth(elem_ty);
+                    if matches!(w, 8 | 16 | 32 | 64) {
+                        i64::from(w / 8)
+                    } else {
+                        return None;
+                    }
+                }
+                LLVMTypeKind::LLVMFloatTypeKind => 4,
+                LLVMTypeKind::LLVMDoubleTypeKind => 8,
+                _ => return None,
+            }
         };
         let step = LLVMConstIntGetSExtValue(idx).checked_mul(elem_size)?;
         total = total.checked_add(step)?;
@@ -50,6 +64,8 @@ pub(in super::super) unsafe fn constant_state_offset(
     None
 }
 
+/// Byte size for tightly packed scalar or power-of-two vector types where
+/// `LLVMStoreSizeOfType == LLVMABISizeOfType == elem * lanes`.
 pub(in super::super) unsafe fn scalar_or_vec_byte_size(ty: LLVMTypeRef) -> Option<i64> {
     match LLVMGetTypeKind(ty) {
         LLVMTypeKind::LLVMFloatTypeKind => Some(4),
@@ -63,8 +79,12 @@ pub(in super::super) unsafe fn scalar_or_vec_byte_size(ty: LLVMTypeRef) -> Optio
             }
         }
         LLVMTypeKind::LLVMVectorTypeKind => {
+            let lanes = LLVMGetVectorSize(ty);
+            if !lanes.is_power_of_two() {
+                return None;
+            }
             let elem = scalar_or_vec_byte_size(LLVMGetElementType(ty))?;
-            elem.checked_mul(i64::from(LLVMGetVectorSize(ty)))
+            elem.checked_mul(i64::from(lanes))
         }
         _ => None,
     }
@@ -349,7 +369,9 @@ pub(super) unsafe fn promote_constant_state_slots(
                             return false;
                         };
                         state_accesses.push((off, sz, ty, false, inst));
-                    } else if let Some(range) = state_array_byte_range(ptr, state_param) {
+                    } else if let Some(range) = scalar_or_vec_byte_size(LLVMTypeOf(inst))
+                        .and_then(|sz| state_array_byte_range(ptr, state_param, sz))
+                    {
                         // Proven bounded `[N x T]` delay/state array inside `state_param`:
                         // forbid promoting any overlapping slot, while allowing disjoint
                         // scalar smoother slots (e.g. `greyhole` `y0..y23`) to promote.
@@ -376,7 +398,9 @@ pub(super) unsafe fn promote_constant_state_slots(
                             return false;
                         };
                         state_accesses.push((off, sz, ty, true, inst));
-                    } else if let Some(range) = state_array_byte_range(ptr, state_param) {
+                    } else if let Some(range) = scalar_or_vec_byte_size(LLVMTypeOf(val))
+                        .and_then(|sz| state_array_byte_range(ptr, state_param, sz))
+                    {
                         forbidden_ranges.push(range);
                     } else {
                         if LLVMGetMetadata(inst, tbaa_kind).is_null()
@@ -491,7 +515,10 @@ pub(super) unsafe fn promote_constant_state_slots(
                     continue;
                 }
                 let orig_align = LLVMGetAlignment(acc_inst).max(1);
-                let elem_align = orig_align.min(elem_sz as u32).max(1);
+                let elem_pow2 = 1u32
+                    .checked_shl(elem_sz.trailing_zeros())
+                    .unwrap_or(1u32 << 31);
+                let elem_align = orig_align.min(elem_pow2).max(1);
                 let tbaa = LLVMGetMetadata(acc_inst, tbaa_kind);
                 LLVMPositionBuilderBefore(sb, acc_inst);
                 if is_store {
@@ -605,7 +632,10 @@ pub(super) unsafe fn promote_constant_state_slots(
                 } else {
                     1
                 };
-                let elem_align = orig_align.min(elem_sz as u32).max(1);
+                let elem_pow2 = 1u32
+                    .checked_shl(elem_sz.trailing_zeros())
+                    .unwrap_or(1u32 << 31);
+                let elem_align = orig_align.min(elem_pow2).max(1);
                 let tbaa = LLVMGetMetadata(g_inst, tbaa_kind);
                 LLVMPositionBuilderBefore(sb, g_inst);
                 let mut vec_val = LLVMGetPoison(ret_ty);
@@ -1002,6 +1032,345 @@ pub(super) unsafe fn promote_constant_state_slots(
         LLVMAddIncoming(phi, bvals.as_mut_ptr(), bbbs.as_mut_ptr(), 1);
         let st = LLVMBuildStore(exit_b, final_val, pre_ptr);
         LLVMSetAlignment(st, align);
+    }
+
+    LLVMDisposeBuilder(pre_b);
+    LLVMDisposeBuilder(phi_b);
+    LLVMDisposeBuilder(exit_b);
+    true
+}
+
+unsafe fn flag_scalar_byte_size(ty: LLVMTypeRef) -> Option<i64> {
+    match LLVMGetTypeKind(ty) {
+        LLVMTypeKind::LLVMIntegerTypeKind => {
+            let w = LLVMGetIntTypeWidth(ty);
+            if matches!(w, 1 | 8 | 16 | 32 | 64) {
+                Some((i64::from(w) + 7) / 8)
+            } else {
+                None
+            }
+        }
+        LLVMTypeKind::LLVMFloatTypeKind => Some(4),
+        LLVMTypeKind::LLVMDoubleTypeKind => Some(8),
+        _ => None,
+    }
+}
+
+/// Multi-block counterpart to `promote_constant_state_slots` for large stateful
+/// loops (e.g. `bubble`, which exceeds LICM's MemorySSA cap before Stage 3 SLP
+/// shrinks its memory access count): promotes any constant-offset scalar state
+/// flag that controls an internal loop branch and is unconditionally overwritten
+/// with a loop-invariant value on every iteration (e.g. `if started: ...; started = true`).
+/// Promoting that single slot to a header PHI unlocks Pass A1 versioning/peeling,
+/// collapsing the loop into a single block for `delay_decouple` and `loop_distribute`.
+pub(super) unsafe fn promote_invariant_branch_state_flags(
+    context: LLVMContextRef,
+    function: LLVMValueRef,
+    lp: &SimpleLoop,
+) -> bool {
+    if lp.blocks.len() < 2 || lp.blocks.len() > 8 || lp.exit_from != lp.latch {
+        return false;
+    }
+    let pre_term = LLVMGetBasicBlockTerminator(lp.preheader);
+    if pre_term.is_null() || LLVMGetNumSuccessors(pre_term) != 1 {
+        return false;
+    }
+    let state_param = LLVMGetParam(function, 0);
+    let must_exec = super::cfg::unconditional_loop_blocks(lp);
+    let mut block_order: HashMap<LLVMBasicBlockRef, usize> = HashMap::new();
+    for (idx, &bb) in lp.blocks.iter().enumerate() {
+        block_order.insert(bb, idx);
+    }
+
+    // 1. Find constant-offset state loads driving an internal conditional branch.
+    let mut branch_offsets: HashSet<i64> = HashSet::new();
+    for &bb in &lp.blocks {
+        let term = LLVMGetBasicBlockTerminator(bb);
+        if term.is_null()
+            || LLVMGetInstructionOpcode(term) != LLVMOpcode::LLVMBr
+            || LLVMGetNumSuccessors(term) != 2
+        {
+            continue;
+        }
+        let s0 = LLVMGetSuccessor(term, 0);
+        let s1 = LLVMGetSuccessor(term, 1);
+        if !lp.block_set.contains(&s0) || !lp.block_set.contains(&s1) {
+            continue;
+        }
+        let mut inspect_load = |val: LLVMValueRef| {
+            let inst = LLVMIsAInstruction(val);
+            if !inst.is_null()
+                && lp.block_set.contains(&LLVMGetInstructionParent(inst))
+                && LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMLoad
+                && !is_volatile_or_atomic(inst)
+            {
+                if let Some(off) = constant_state_offset(LLVMGetOperand(inst, 0), state_param) {
+                    if flag_scalar_byte_size(LLVMTypeOf(inst)).is_some() {
+                        branch_offsets.insert(off);
+                    }
+                }
+            }
+        };
+        let cond = LLVMGetOperand(term, 0);
+        inspect_load(cond);
+        let cinst = LLVMIsAInstruction(cond);
+        if !cinst.is_null()
+            && lp.block_set.contains(&LLVMGetInstructionParent(cinst))
+            && matches!(
+                LLVMGetInstructionOpcode(cinst),
+                LLVMOpcode::LLVMICmp | LLVMOpcode::LLVMFCmp | LLVMOpcode::LLVMXor
+            )
+        {
+            for oi in 0..LLVMGetNumOperands(cinst) as u32 {
+                inspect_load(LLVMGetOperand(cinst, oi));
+            }
+        }
+    }
+    if branch_offsets.is_empty() {
+        return false;
+    }
+
+    // 2. Scan all memory ops across `lp` to ensure soundness and gather
+    //    exact loads/stores for each candidate offset.
+    struct FlagSlot {
+        ty: LLVMTypeRef,
+        size: i64,
+        align: u32,
+        loads: Vec<(LLVMBasicBlockRef, usize, LLVMValueRef)>,
+        stores: Vec<(LLVMBasicBlockRef, usize, LLVMValueRef, LLVMValueRef)>,
+        valid: bool,
+    }
+    let mut cands: HashMap<i64, FlagSlot> = HashMap::new();
+    let mut other_state_intervals: Vec<(i64, i64)> = Vec::new();
+    let mut other_store_intervals: Vec<(i64, i64)> = Vec::new();
+
+    for &bb in &lp.blocks {
+        let mut inst_idx = 0usize;
+        let mut inst = LLVMGetFirstInstruction(bb);
+        while !inst.is_null() {
+            match LLVMGetInstructionOpcode(inst) {
+                LLVMOpcode::LLVMLoad => {
+                    if is_volatile_or_atomic(inst) {
+                        return false;
+                    }
+                    let ptr = LLVMGetOperand(inst, 0);
+                    if let Some(off) = constant_state_offset(ptr, state_param) {
+                        let ty = LLVMTypeOf(inst);
+                        let sz = flag_scalar_byte_size(ty).or_else(|| scalar_or_vec_byte_size(ty));
+                        if branch_offsets.contains(&off) {
+                            if let Some(sz) = sz {
+                                let align = LLVMGetAlignment(inst).max(1);
+                                let entry = cands.entry(off).or_insert_with(|| FlagSlot {
+                                    ty,
+                                    size: sz,
+                                    align,
+                                    loads: Vec::new(),
+                                    stores: Vec::new(),
+                                    valid: true,
+                                });
+                                if entry.ty != ty || entry.size != sz {
+                                    entry.valid = false;
+                                }
+                                entry.align = entry.align.min(align);
+                                entry.loads.push((bb, inst_idx, inst));
+                            } else {
+                                return false;
+                            }
+                        } else if let Some(sz) = sz {
+                            other_state_intervals.push((off, off.saturating_add(sz)));
+                        } else {
+                            return false;
+                        }
+                    } else if let Some(range) = flag_scalar_byte_size(LLVMTypeOf(inst))
+                        .or_else(|| scalar_or_vec_byte_size(LLVMTypeOf(inst)))
+                        .and_then(|sz| state_array_byte_range(ptr, state_param, sz))
+                    {
+                        other_state_intervals.push(range);
+                    } else if pointer_may_alias_state(ptr, state_param, function) {
+                        return false;
+                    }
+                }
+                LLVMOpcode::LLVMStore => {
+                    if is_volatile_or_atomic(inst) {
+                        return false;
+                    }
+                    let val = LLVMGetOperand(inst, 0);
+                    let ptr = LLVMGetOperand(inst, 1);
+                    if let Some(off) = constant_state_offset(ptr, state_param) {
+                        let ty = LLVMTypeOf(val);
+                        let sz = flag_scalar_byte_size(ty).or_else(|| scalar_or_vec_byte_size(ty));
+                        if branch_offsets.contains(&off) {
+                            if let Some(sz) = sz {
+                                let align = LLVMGetAlignment(inst).max(1);
+                                let entry = cands.entry(off).or_insert_with(|| FlagSlot {
+                                    ty,
+                                    size: sz,
+                                    align,
+                                    loads: Vec::new(),
+                                    stores: Vec::new(),
+                                    valid: true,
+                                });
+                                if entry.ty != ty || entry.size != sz {
+                                    entry.valid = false;
+                                }
+                                entry.align = entry.align.min(align);
+                                entry.stores.push((bb, inst_idx, inst, val));
+                            } else {
+                                return false;
+                            }
+                        } else if let Some(sz) = sz {
+                            let range = (off, off.saturating_add(sz));
+                            other_state_intervals.push(range);
+                            other_store_intervals.push(range);
+                        } else {
+                            return false;
+                        }
+                    } else if let Some(range) = flag_scalar_byte_size(LLVMTypeOf(val))
+                        .or_else(|| scalar_or_vec_byte_size(LLVMTypeOf(val)))
+                        .and_then(|sz| state_array_byte_range(ptr, state_param, sz))
+                    {
+                        other_state_intervals.push(range);
+                        other_store_intervals.push(range);
+                    } else if pointer_may_alias_state(ptr, state_param, function) {
+                        return false;
+                    }
+                }
+                LLVMOpcode::LLVMCall => {
+                    let name = fn_name(LLVMGetCalledValue(inst));
+                    if !is_pure_math_callee_name(&name) {
+                        return false;
+                    }
+                }
+                LLVMOpcode::LLVMInvoke
+                | LLVMOpcode::LLVMAtomicRMW
+                | LLVMOpcode::LLVMAtomicCmpXchg
+                | LLVMOpcode::LLVMFence => {
+                    return false;
+                }
+                _ => {}
+            }
+            inst_idx += 1;
+            inst = LLVMGetNextInstruction(inst);
+        }
+    }
+
+    // 3. Filter to candidates that have NO overlapping other state access,
+    //    exactly ONE unconditional store writing a loop-invariant value, and
+    //    every load strictly preceding that store in loop topological order.
+    let mut promote: Vec<(
+        i64,
+        LLVMTypeRef,
+        u32,
+        LLVMValueRef,
+        LLVMValueRef,
+        Vec<LLVMValueRef>,
+    )> = Vec::new();
+    let mut sorted_offs: Vec<i64> = cands.keys().copied().collect();
+    sorted_offs.sort();
+    let cand_intervals: Vec<(i64, i64)> = sorted_offs
+        .iter()
+        .map(|&off| (off, off.saturating_add(cands[&off].size)))
+        .collect();
+    for (cand_idx, &off) in sorted_offs.iter().enumerate() {
+        let slot = &cands[&off];
+        if !slot.valid || slot.loads.is_empty() || slot.stores.len() != 1 {
+            continue;
+        }
+        let end = off.saturating_add(slot.size);
+        let overlaps_other = other_state_intervals
+            .iter()
+            .chain(other_store_intervals.iter())
+            .any(|&(lo, hi)| off < hi && lo < end);
+        let overlaps_cand = cand_intervals
+            .iter()
+            .enumerate()
+            .any(|(j, &(lo, hi))| j != cand_idx && off < hi && lo < end);
+        if overlaps_other || overlaps_cand {
+            continue;
+        }
+        let (st_bb, st_idx, st_inst, st_val) = slot.stores[0];
+        if !must_exec.contains(&st_bb) || is_defined_in_loop(st_val, &lp.block_set) {
+            continue;
+        }
+        let Some(&st_ord) = block_order.get(&st_bb) else {
+            continue;
+        };
+        let all_loads_before = slot.loads.iter().all(|&(ld_bb, ld_idx, _)| {
+            block_order
+                .get(&ld_bb)
+                .is_some_and(|&ld_ord| ld_ord < st_ord || (ld_ord == st_ord && ld_idx < st_idx))
+        });
+        if !all_loads_before {
+            continue;
+        }
+        let ld_insts = slot.loads.iter().map(|&(_, _, li)| li).collect();
+        promote.push((off, slot.ty, slot.align.max(1), st_inst, st_val, ld_insts));
+    }
+    if promote.is_empty() {
+        return false;
+    }
+
+    // Ensure a dedicated exit block for the promoted exit store(s).
+    let store_exit_bb = if lp.exit_only_from_exit_block {
+        lp.exit
+    } else {
+        let split_bb = LLVMInsertBasicBlockInContext(context, lp.exit, c"flag.exit".as_ptr());
+        redirect_terminator_target(lp.exit_from, lp.exit, split_bb);
+        let sb = LLVMCreateBuilderInContext(context);
+        LLVMPositionBuilderAtEnd(sb, split_bb);
+        LLVMBuildBr(sb, lp.exit);
+        LLVMDisposeBuilder(sb);
+        let exit_phis = header_phis(lp.exit);
+        let exit_updates: Vec<(LLVMValueRef, LLVMValueRef)> = exit_phis
+            .iter()
+            .filter_map(|&phi| Some((phi, phi_incoming_for(phi, lp.exit_from)?)))
+            .collect();
+        for (phi, ival) in exit_updates {
+            let _ = replace_phi_incoming_edge(context, phi, lp.exit_from, ival, split_bb);
+        }
+        split_bb
+    };
+
+    let i8_ty = LLVMInt8TypeInContext(context);
+    let i64_ty = LLVMInt64TypeInContext(context);
+    let pre_b = LLVMCreateBuilderInContext(context);
+    LLVMPositionBuilderBefore(pre_b, pre_term);
+    let phi_b = LLVMCreateBuilderInContext(context);
+    LLVMPositionBuilderBefore(phi_b, LLVMGetFirstInstruction(lp.header));
+    let exit_b = LLVMCreateBuilderInContext(context);
+    let mut exit_insert = LLVMGetFirstInstruction(store_exit_bb);
+    while !exit_insert.is_null() && LLVMGetInstructionOpcode(exit_insert) == LLVMOpcode::LLVMPHI {
+        exit_insert = LLVMGetNextInstruction(exit_insert);
+    }
+    LLVMPositionBuilderBefore(exit_b, exit_insert);
+
+    for (off, ty, align, st_inst, st_val, ld_insts) in promote {
+        let pre_ptr = if off == 0 {
+            state_param
+        } else {
+            let mut idx = [LLVMConstInt(i64_ty, off as u64, 1)];
+            LLVMBuildGEP2(
+                pre_b,
+                i8_ty,
+                state_param,
+                idx.as_mut_ptr(),
+                1,
+                c"fp".as_ptr(),
+            )
+        };
+        let init_val = LLVMBuildLoad2(pre_b, ty, pre_ptr, c"finit".as_ptr());
+        LLVMSetAlignment(init_val, align);
+        let phi = LLVMBuildPhi(phi_b, ty, c"fphi".as_ptr());
+        let mut vals = [init_val, st_val];
+        let mut bbs = [lp.preheader, lp.latch];
+        LLVMAddIncoming(phi, vals.as_mut_ptr(), bbs.as_mut_ptr(), 2);
+        for ld in ld_insts {
+            LLVMReplaceAllUsesWith(ld, phi);
+            LLVMInstructionEraseFromParent(ld);
+        }
+        LLVMInstructionEraseFromParent(st_inst);
+        let exit_st = LLVMBuildStore(exit_b, st_val, pre_ptr);
+        LLVMSetAlignment(exit_st, align);
     }
 
     LLVMDisposeBuilder(pre_b);

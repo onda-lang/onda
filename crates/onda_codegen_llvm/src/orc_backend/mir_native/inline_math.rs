@@ -144,69 +144,138 @@ pub(super) unsafe fn mark_preferred_branch(context: LLVMContextRef, branch: LLVM
     set_branch_weights(context, branch, 15, 1);
 }
 
-unsafe fn f32_intrinsic_1(
+/// Polymorphic helper for building scalar or vector `f32`/`f64` math
+/// kernels with shared FMA / intrinsic / bitcast builders.
+#[derive(Clone, Copy)]
+struct FpKind {
     context: LLVMContextRef,
-    module: LLVMModuleRef,
-    builder: LLVMBuilderRef,
-    name: &str,
-    arg: LLVMValueRef,
-) -> Result<LLVMValueRef, MirCodegenError> {
-    let f32_ty = LLVMFloatTypeInContext(context);
-    let mut params = [f32_ty];
-    let fn_ty = LLVMFunctionType(f32_ty, params.as_mut_ptr(), 1, 0);
-    let f = ensure_named_function(module, name, fn_ty)?;
-    let mut args = [arg];
-    Ok(LLVMBuildCall2(
-        builder,
-        fn_ty,
-        f,
-        args.as_mut_ptr(),
-        1,
-        c"i1".as_ptr(),
-    ))
+    fp_ty: LLVMTypeRef,
+    int_ty: LLVMTypeRef,
+    lanes: u32,
+    is_f64: bool,
 }
 
-unsafe fn f32_fma(
-    context: LLVMContextRef,
-    module: LLVMModuleRef,
-    builder: LLVMBuilderRef,
-    a: LLVMValueRef,
-    b: LLVMValueRef,
-    c: LLVMValueRef,
-) -> Result<LLVMValueRef, MirCodegenError> {
-    let f32_ty = LLVMFloatTypeInContext(context);
-    let mut params = [f32_ty, f32_ty, f32_ty];
-    let fn_ty = LLVMFunctionType(f32_ty, params.as_mut_ptr(), 3, 0);
-    let f = ensure_named_function(module, "llvm.fma.f32", fn_ty)?;
-    let mut args = [a, b, c];
-    Ok(LLVMBuildCall2(
-        builder,
-        fn_ty,
-        f,
-        args.as_mut_ptr(),
-        3,
-        c"fma".as_ptr(),
-    ))
-}
+impl FpKind {
+    unsafe fn of(context: LLVMContextRef, x: LLVMValueRef) -> Self {
+        let fp_ty = LLVMTypeOf(x);
+        let is_vec = LLVMGetTypeKind(fp_ty) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind;
+        let lanes = if is_vec { LLVMGetVectorSize(fp_ty) } else { 0 };
+        let elem_ty = if is_vec {
+            LLVMGetElementType(fp_ty)
+        } else {
+            fp_ty
+        };
+        let is_f64 = LLVMGetTypeKind(elem_ty) == llvm_sys::LLVMTypeKind::LLVMDoubleTypeKind;
+        let int_scalar = if is_f64 {
+            LLVMInt64TypeInContext(context)
+        } else {
+            LLVMInt32TypeInContext(context)
+        };
+        let int_ty = if is_vec {
+            LLVMVectorType(int_scalar, lanes)
+        } else {
+            int_scalar
+        };
+        Self {
+            context,
+            fp_ty,
+            int_ty,
+            lanes,
+            is_f64,
+        }
+    }
 
-unsafe fn f32_const(context: LLVMContextRef, v: f64) -> LLVMValueRef {
-    LLVMConstReal(LLVMFloatTypeInContext(context), v)
-}
+    fn suffix(self) -> String {
+        let scalar = if self.is_f64 { "f64" } else { "f32" };
+        if self.lanes > 0 {
+            format!("v{}{scalar}", self.lanes)
+        } else {
+            scalar.to_owned()
+        }
+    }
 
-unsafe fn f32_to_bits(
-    context: LLVMContextRef,
-    builder: LLVMBuilderRef,
-    x: LLVMValueRef,
-) -> LLVMValueRef {
-    LLVMBuildBitCast(builder, x, LLVMInt32TypeInContext(context), c"f2u".as_ptr())
-}
+    unsafe fn fp_c(self, v: f64) -> LLVMValueRef {
+        let scalar_ty = if self.is_f64 {
+            LLVMDoubleTypeInContext(self.context)
+        } else {
+            LLVMFloatTypeInContext(self.context)
+        };
+        let s = LLVMConstReal(scalar_ty, v);
+        if self.lanes > 0 {
+            let mut elts = vec![s; self.lanes as usize];
+            LLVMConstVector(elts.as_mut_ptr(), self.lanes)
+        } else {
+            s
+        }
+    }
 
-unsafe fn bits_to_f32(
-    context: LLVMContextRef,
-    builder: LLVMBuilderRef,
-    u: LLVMValueRef,
-) -> LLVMValueRef {
-    LLVMBuildBitCast(builder, u, LLVMFloatTypeInContext(context), c"u2f".as_ptr())
+    unsafe fn int_c(self, v: u64) -> LLVMValueRef {
+        let scalar_ty = if self.is_f64 {
+            LLVMInt64TypeInContext(self.context)
+        } else {
+            LLVMInt32TypeInContext(self.context)
+        };
+        let s = LLVMConstInt(scalar_ty, v, 0);
+        if self.lanes > 0 {
+            let mut elts = vec![s; self.lanes as usize];
+            LLVMConstVector(elts.as_mut_ptr(), self.lanes)
+        } else {
+            s
+        }
+    }
+
+    unsafe fn unary(
+        self,
+        module: LLVMModuleRef,
+        builder: LLVMBuilderRef,
+        base: &str,
+        arg: LLVMValueRef,
+    ) -> Result<LLVMValueRef, MirCodegenError> {
+        let name = format!("{base}.{}", self.suffix());
+        let mut params = [self.fp_ty];
+        let fn_ty = LLVMFunctionType(self.fp_ty, params.as_mut_ptr(), 1, 0);
+        let f = ensure_named_function(module, &name, fn_ty)?;
+        let mut args = [arg];
+        Ok(LLVMBuildCall2(
+            builder,
+            fn_ty,
+            f,
+            args.as_mut_ptr(),
+            1,
+            c"i1".as_ptr(),
+        ))
+    }
+
+    unsafe fn fma(
+        self,
+        module: LLVMModuleRef,
+        builder: LLVMBuilderRef,
+        a: LLVMValueRef,
+        b: LLVMValueRef,
+        c: LLVMValueRef,
+    ) -> Result<LLVMValueRef, MirCodegenError> {
+        let name = format!("llvm.fma.{}", self.suffix());
+        let mut params = [self.fp_ty, self.fp_ty, self.fp_ty];
+        let fn_ty = LLVMFunctionType(self.fp_ty, params.as_mut_ptr(), 3, 0);
+        let f = ensure_named_function(module, &name, fn_ty)?;
+        let mut args = [a, b, c];
+        Ok(LLVMBuildCall2(
+            builder,
+            fn_ty,
+            f,
+            args.as_mut_ptr(),
+            3,
+            c"fma".as_ptr(),
+        ))
+    }
+
+    unsafe fn to_bits(self, builder: LLVMBuilderRef, x: LLVMValueRef) -> LLVMValueRef {
+        LLVMBuildBitCast(builder, x, self.int_ty, c"f2u".as_ptr())
+    }
+
+    unsafe fn bits_to_fp(self, builder: LLVMBuilderRef, u: LLVMValueRef) -> LLVMValueRef {
+        LLVMBuildBitCast(builder, u, self.fp_ty, c"u2f".as_ptr())
+    }
 }
 
 /// Shared 3-part pi/2 Cody-Waite reduction returning `(r, q2, ki_bits)`.
@@ -218,75 +287,47 @@ unsafe fn build_pi2_reduce(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<(LLVMValueRef, LLVMValueRef, LLVMValueRef), MirCodegenError> {
-    let k_mul = LLVMBuildFMul(builder, x, f32_const(context, INV_PI2), c"km".as_ptr());
-    let k = f32_intrinsic_1(context, module, builder, "llvm.rint.f32", k_mul)?;
-    let neg_k = LLVMBuildFNeg(builder, k, c"nk".as_ptr());
-    let r1 = f32_fma(
-        context,
-        module,
-        builder,
-        neg_k,
-        f32_const(context, PI2_1),
-        x,
-    )?;
-    let r2 = f32_fma(
-        context,
-        module,
-        builder,
-        neg_k,
-        f32_const(context, PI2_2),
-        r1,
-    )?;
-    let r = f32_fma(
-        context,
-        module,
-        builder,
-        neg_k,
-        f32_const(context, PI2_3),
-        r2,
-    )?;
+    let k = FpKind::of(context, x);
+    let k_mul = LLVMBuildFMul(builder, x, k.fp_c(INV_PI2), c"km".as_ptr());
+    let kv = k.unary(module, builder, "llvm.rint", k_mul)?;
+    let neg_k = LLVMBuildFNeg(builder, kv, c"nk".as_ptr());
+    let r1 = k.fma(module, builder, neg_k, k.fp_c(PI2_1), x)?;
+    let r2 = k.fma(module, builder, neg_k, k.fp_c(PI2_2), r1)?;
+    let r = k.fma(module, builder, neg_k, k.fp_c(PI2_3), r2)?;
     let q2 = LLVMBuildFMul(builder, r, r, c"q2".as_ptr());
-    let k_shifted = LLVMBuildFAdd(
-        builder,
-        k,
-        f32_const(context, MAGIC_INT_F32),
-        c"ks".as_ptr(),
-    );
-    let ki = f32_to_bits(context, builder, k_shifted);
+    let k_shifted = LLVMBuildFAdd(builder, kv, k.fp_c(MAGIC_INT_F32), c"ks".as_ptr());
+    let ki = k.to_bits(builder, k_shifted);
     Ok((r, q2, ki))
 }
 
 /// Estrin degree-9 odd minimax polynomial for `sin(r)` on `[-pi/2, pi/2]`
-/// (4 FMAs, 4 constants, <= 2 ULP, p99.9 = 1 ULP). Keeping the constant
-/// footprint to 4 registers prevents YMM register-rotation churn in dense
-/// multi-partial loops (e.g. `additive64`).
+/// (4 FMAs, 4 constants, <= 2 ULP, p99.9 = 1 ULP).
 unsafe fn build_sin_estrin_poly(
     context: LLVMContextRef,
     module: LLVMModuleRef,
     builder: LLVMBuilderRef,
     r: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
+    let k = FpKind::of(context, r);
     let r2_sq = LLVMBuildFMul(builder, r, r, c"r2".as_ptr());
     let r4 = LLVMBuildFMul(builder, r2_sq, r2_sq, c"r4".as_ptr());
-    let p01 = f32_fma(
-        context,
+    let p01 = k.fma(
         module,
         builder,
-        f32_const(context, 8.333_017_118_3e-3),
+        k.fp_c(8.333_017_118_3e-3),
         r2_sq,
-        f32_const(context, -1.666_665_673_3e-1),
+        k.fp_c(-1.666_665_673_3e-1),
     )?;
-    let p23 = f32_fma(
-        context,
+    let p23 = k.fma(
         module,
         builder,
-        f32_const(context, 2.600_093_694_1e-6),
+        k.fp_c(2.600_093_694_1e-6),
         r2_sq,
-        f32_const(context, -1.980_663_364_5e-4),
+        k.fp_c(-1.980_663_364_5e-4),
     )?;
-    let p = f32_fma(context, module, builder, p23, r4, p01)?;
+    let p = k.fma(module, builder, p23, r4, p01)?;
     let r3 = LLVMBuildFMul(builder, r, r2_sq, c"r3".as_ptr());
-    f32_fma(context, module, builder, p, r3, r)
+    k.fma(module, builder, p, r3, r)
 }
 
 unsafe fn build_sin_core(
@@ -296,54 +337,27 @@ unsafe fn build_sin_core(
     x: LLVMValueRef,
     preserve_neg_zero: bool,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let i32_ty = LLVMInt32TypeInContext(context);
-    // pi-reduction to [-pi/2, pi/2] + single Estrin degree-11 odd minimax
-    // polynomial (5 FMAs, zero cos branch, zero select, <= 2 ULP on [-1e3, 1e3]).
-    let k_mul = LLVMBuildFMul(builder, x, f32_const(context, INV_PI), c"km".as_ptr());
-    let k = f32_intrinsic_1(context, module, builder, "llvm.rint.f32", k_mul)?;
-    let neg_k = LLVMBuildFNeg(builder, k, c"nk".as_ptr());
-    let r1 = f32_fma(context, module, builder, neg_k, f32_const(context, PI_1), x)?;
-    let r2 = f32_fma(
-        context,
-        module,
-        builder,
-        neg_k,
-        f32_const(context, PI_2),
-        r1,
-    )?;
-    let r = f32_fma(
-        context,
-        module,
-        builder,
-        neg_k,
-        f32_const(context, PI_3),
-        r2,
-    )?;
+    let k = FpKind::of(context, x);
+    let k_mul = LLVMBuildFMul(builder, x, k.fp_c(INV_PI), c"km".as_ptr());
+    let kv = k.unary(module, builder, "llvm.rint", k_mul)?;
+    let neg_k = LLVMBuildFNeg(builder, kv, c"nk".as_ptr());
+    let r1 = k.fma(module, builder, neg_k, k.fp_c(PI_1), x)?;
+    let r2 = k.fma(module, builder, neg_k, k.fp_c(PI_2), r1)?;
+    let r = k.fma(module, builder, neg_k, k.fp_c(PI_3), r2)?;
     let y = build_sin_estrin_poly(context, module, builder, r)?;
-    let k_shifted = LLVMBuildFAdd(
+    let k_shifted = LLVMBuildFAdd(builder, kv, k.fp_c(MAGIC_INT_F32), c"ks".as_ptr());
+    let ki = k.to_bits(builder, k_shifted);
+    let sign = LLVMBuildShl(builder, ki, k.int_c(31), c"sign".as_ptr());
+    let res = k.bits_to_fp(
         builder,
-        k,
-        f32_const(context, MAGIC_INT_F32),
-        c"ks".as_ptr(),
-    );
-    let ki = f32_to_bits(context, builder, k_shifted);
-    let sign = LLVMBuildShl(builder, ki, LLVMConstInt(i32_ty, 31, 0), c"sign".as_ptr());
-    let res = bits_to_f32(
-        context,
-        builder,
-        LLVMBuildXor(
-            builder,
-            f32_to_bits(context, builder, y),
-            sign,
-            c"xs".as_ptr(),
-        ),
+        LLVMBuildXor(builder, k.to_bits(builder, y), sign, c"xs".as_ptr()),
     );
     if preserve_neg_zero {
         let is_zero = LLVMBuildFCmp(
             builder,
             LLVMRealPredicate::LLVMRealOEQ,
             x,
-            f32_const(context, 0.0),
+            k.fp_c(0.0),
             c"iz".as_ptr(),
         );
         Ok(LLVMBuildSelect(builder, is_zero, x, res, c"sin_z".as_ptr()))
@@ -362,44 +376,29 @@ unsafe fn build_pi2_sincos_parts(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<(LLVMValueRef, LLVMValueRef, LLVMValueRef), MirCodegenError> {
+    let k = FpKind::of(context, x);
     let (r, q2, ki) = build_pi2_reduce(context, module, builder, x)?;
-    let sp = f32_fma(
-        context,
+    let sp = k.fma(
         module,
         builder,
-        f32_const(context, -1.951_529_589_1e-4),
+        k.fp_c(-1.951_529_589_1e-4),
         q2,
-        f32_const(context, 8.332_160_873_6e-3),
+        k.fp_c(8.332_160_873_6e-3),
     )?;
-    let sp = f32_fma(
-        context,
-        module,
-        builder,
-        sp,
-        q2,
-        f32_const(context, -1.666_665_461_1e-1),
-    )?;
+    let sp = k.fma(module, builder, sp, q2, k.fp_c(-1.666_665_461_1e-1))?;
     let q3 = LLVMBuildFMul(builder, q2, r, c"q3".as_ptr());
-    let s = f32_fma(context, module, builder, sp, q3, r)?;
+    let s = k.fma(module, builder, sp, q3, r)?;
 
-    let cp = f32_fma(
-        context,
+    let cp = k.fma(
         module,
         builder,
-        f32_const(context, 2.443_315_711_809_948e-5),
+        k.fp_c(2.443_315_711_809_948e-5),
         q2,
-        f32_const(context, -1.388_731_625_493_765e-3),
+        k.fp_c(-1.388_731_625_493_765e-3),
     )?;
-    let cp = f32_fma(
-        context,
-        module,
-        builder,
-        cp,
-        q2,
-        f32_const(context, 4.166_664_568_298_827e-2),
-    )?;
-    let cp = f32_fma(context, module, builder, cp, q2, f32_const(context, -0.5))?;
-    let c = f32_fma(context, module, builder, cp, q2, f32_const(context, 1.0))?;
+    let cp = k.fma(module, builder, cp, q2, k.fp_c(4.166_664_568_298_827e-2))?;
+    let cp = k.fma(module, builder, cp, q2, k.fp_c(-0.5))?;
+    let c = k.fma(module, builder, cp, q2, k.fp_c(1.0))?;
     Ok((s, c, ki))
 }
 
@@ -409,31 +408,25 @@ unsafe fn build_sin_pi2_core(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let i32_ty = LLVMInt32TypeInContext(context);
+    let k = FpKind::of(context, x);
     let (s, c, ki) = build_pi2_sincos_parts(context, module, builder, x)?;
     let odd = LLVMBuildICmp(
         builder,
         LLVMIntPredicate::LLVMIntNE,
-        LLVMBuildAnd(builder, ki, LLVMConstInt(i32_ty, 1, 0), c"odd".as_ptr()),
-        LLVMConstInt(i32_ty, 0, 0),
+        LLVMBuildAnd(builder, ki, k.int_c(1), c"odd".as_ptr()),
+        k.int_c(0),
         c"is_odd".as_ptr(),
     );
     let y = LLVMBuildSelect(builder, odd, c, s, c"sc".as_ptr());
     let sign = LLVMBuildShl(
         builder,
-        LLVMBuildAnd(builder, ki, LLVMConstInt(i32_ty, 2, 0), c"sb".as_ptr()),
-        LLVMConstInt(i32_ty, 30, 0),
+        LLVMBuildAnd(builder, ki, k.int_c(2), c"sb".as_ptr()),
+        k.int_c(30),
         c"sign".as_ptr(),
     );
-    Ok(bits_to_f32(
-        context,
+    Ok(k.bits_to_fp(
         builder,
-        LLVMBuildXor(
-            builder,
-            f32_to_bits(context, builder, y),
-            sign,
-            c"xs".as_ptr(),
-        ),
+        LLVMBuildXor(builder, k.to_bits(builder, y), sign, c"xs".as_ptr()),
     ))
 }
 
@@ -443,32 +436,26 @@ unsafe fn build_cos_core(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let i32_ty = LLVMInt32TypeInContext(context);
+    let k = FpKind::of(context, x);
     let (s, c, ki) = build_pi2_sincos_parts(context, module, builder, x)?;
     let odd = LLVMBuildICmp(
         builder,
         LLVMIntPredicate::LLVMIntNE,
-        LLVMBuildAnd(builder, ki, LLVMConstInt(i32_ty, 1, 0), c"odd".as_ptr()),
-        LLVMConstInt(i32_ty, 0, 0),
+        LLVMBuildAnd(builder, ki, k.int_c(1), c"odd".as_ptr()),
+        k.int_c(0),
         c"is_odd".as_ptr(),
     );
     let y = LLVMBuildSelect(builder, odd, s, c, c"cs".as_ptr());
-    let ki1 = LLVMBuildAdd(builder, ki, LLVMConstInt(i32_ty, 1, 0), c"ki1".as_ptr());
+    let ki1 = LLVMBuildAdd(builder, ki, k.int_c(1), c"ki1".as_ptr());
     let sign = LLVMBuildShl(
         builder,
-        LLVMBuildAnd(builder, ki1, LLVMConstInt(i32_ty, 2, 0), c"sb".as_ptr()),
-        LLVMConstInt(i32_ty, 30, 0),
+        LLVMBuildAnd(builder, ki1, k.int_c(2), c"sb".as_ptr()),
+        k.int_c(30),
         c"sign".as_ptr(),
     );
-    Ok(bits_to_f32(
-        context,
+    Ok(k.bits_to_fp(
         builder,
-        LLVMBuildXor(
-            builder,
-            f32_to_bits(context, builder, y),
-            sign,
-            c"xc".as_ptr(),
-        ),
+        LLVMBuildXor(builder, k.to_bits(builder, y), sign, c"xc".as_ptr()),
     ))
 }
 
@@ -479,65 +466,36 @@ unsafe fn build_tan_core(
     x: LLVMValueRef,
     preserve_neg_zero: bool,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let i32_ty = LLVMInt32TypeInContext(context);
+    let k = FpKind::of(context, x);
     let (r, q2, ki) = build_pi2_reduce(context, module, builder, x)?;
-    let mut p = f32_fma(
-        context,
+    let mut p = k.fma(
         module,
         builder,
-        f32_const(context, 9.385_401_855_43e-3),
+        k.fp_c(9.385_401_855_43e-3),
         q2,
-        f32_const(context, 3.119_922_326_97e-3),
+        k.fp_c(3.119_922_326_97e-3),
     )?;
-    p = f32_fma(
-        context,
-        module,
-        builder,
-        p,
-        q2,
-        f32_const(context, 2.443_013_545_25e-2),
-    )?;
-    p = f32_fma(
-        context,
-        module,
-        builder,
-        p,
-        q2,
-        f32_const(context, 5.341_128_070_05e-2),
-    )?;
-    p = f32_fma(
-        context,
-        module,
-        builder,
-        p,
-        q2,
-        f32_const(context, 1.333_879_940_85e-1),
-    )?;
-    p = f32_fma(
-        context,
-        module,
-        builder,
-        p,
-        q2,
-        f32_const(context, 3.333_315_685_48e-1),
-    )?;
+    p = k.fma(module, builder, p, q2, k.fp_c(2.443_013_545_25e-2))?;
+    p = k.fma(module, builder, p, q2, k.fp_c(5.341_128_070_05e-2))?;
+    p = k.fma(module, builder, p, q2, k.fp_c(1.333_879_940_85e-1))?;
+    p = k.fma(module, builder, p, q2, k.fp_c(3.333_315_685_48e-1))?;
     let q3 = LLVMBuildFMul(builder, q2, r, c"q3".as_ptr());
-    let t = f32_fma(context, module, builder, p, q3, r)?;
+    let t = k.fma(module, builder, p, q3, r)?;
     let odd = LLVMBuildICmp(
         builder,
         LLVMIntPredicate::LLVMIntNE,
-        LLVMBuildAnd(builder, ki, LLVMConstInt(i32_ty, 1, 0), c"odd".as_ptr()),
-        LLVMConstInt(i32_ty, 0, 0),
+        LLVMBuildAnd(builder, ki, k.int_c(1), c"odd".as_ptr()),
+        k.int_c(0),
         c"is_odd".as_ptr(),
     );
-    let cot = LLVMBuildFDiv(builder, f32_const(context, -1.0), t, c"cot".as_ptr());
+    let cot = LLVMBuildFDiv(builder, k.fp_c(-1.0), t, c"cot".as_ptr());
     let res = LLVMBuildSelect(builder, odd, cot, t, c"tan".as_ptr());
     if preserve_neg_zero {
         let is_zero = LLVMBuildFCmp(
             builder,
             LLVMRealPredicate::LLVMRealOEQ,
             x,
-            f32_const(context, 0.0),
+            k.fp_c(0.0),
             c"iz".as_ptr(),
         );
         Ok(LLVMBuildSelect(builder, is_zero, x, res, c"tan_z".as_ptr()))
@@ -554,26 +512,20 @@ unsafe fn build_scale_pow2(
     n: LLVMValueRef,
     split_scale: bool,
 ) -> LLVMValueRef {
-    let i32_ty = LLVMInt32TypeInContext(context);
-    let n_shifted = LLVMBuildFAdd(
-        builder,
-        n,
-        f32_const(context, MAGIC_INT_F32),
-        c"ns".as_ptr(),
-    );
+    let k = FpKind::of(context, p);
+    let n_shifted = LLVMBuildFAdd(builder, n, k.fp_c(MAGIC_INT_F32), c"ns".as_ptr());
     let ni = LLVMBuildSub(
         builder,
-        f32_to_bits(context, builder, n_shifted),
-        LLVMConstInt(i32_ty, MAGIC_INT_BITS, 0),
+        k.to_bits(builder, n_shifted),
+        k.int_c(MAGIC_INT_BITS),
         c"ni".as_ptr(),
     );
-    let c127 = LLVMConstInt(i32_ty, 127, 0);
-    let c23 = LLVMConstInt(i32_ty, 23, 0);
+    let c127 = k.int_c(127);
+    let c23 = k.int_c(23);
     if split_scale {
-        let n1 = LLVMBuildAShr(builder, ni, LLVMConstInt(i32_ty, 1, 0), c"n1".as_ptr());
+        let n1 = LLVMBuildAShr(builder, ni, k.int_c(1), c"n1".as_ptr());
         let n2 = LLVMBuildSub(builder, ni, n1, c"n2".as_ptr());
-        let s1 = bits_to_f32(
-            context,
+        let s1 = k.bits_to_fp(
             builder,
             LLVMBuildShl(
                 builder,
@@ -582,8 +534,7 @@ unsafe fn build_scale_pow2(
                 c"s1".as_ptr(),
             ),
         );
-        let s2 = bits_to_f32(
-            context,
+        let s2 = k.bits_to_fp(
             builder,
             LLVMBuildShl(
                 builder,
@@ -595,8 +546,7 @@ unsafe fn build_scale_pow2(
         let t = LLVMBuildFMul(builder, p, s1, c"ps1".as_ptr());
         LLVMBuildFMul(builder, t, s2, c"ps2".as_ptr())
     } else {
-        let s = bits_to_f32(
-            context,
+        let s = k.bits_to_fp(
             builder,
             LLVMBuildShl(
                 builder,
@@ -616,61 +566,37 @@ unsafe fn build_exp_poly_and_scale(
     xc: LLVMValueRef,
     split_scale: bool,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let n = f32_intrinsic_1(
-        context,
+    let k = FpKind::of(context, xc);
+    let n = k.unary(
         module,
         builder,
-        "llvm.rint.f32",
-        LLVMBuildFMul(builder, xc, f32_const(context, LOG2E), c"xl".as_ptr()),
+        "llvm.rint",
+        LLVMBuildFMul(builder, xc, k.fp_c(LOG2E), c"xl".as_ptr()),
     )?;
     let neg_n = LLVMBuildFNeg(builder, n, c"nn".as_ptr());
-    let f1 = f32_fma(
-        context,
-        module,
-        builder,
-        neg_n,
-        f32_const(context, LN2_HI),
-        xc,
-    )?;
-    let f = f32_fma(
-        context,
-        module,
-        builder,
-        neg_n,
-        f32_const(context, LN2_LO),
-        f1,
-    )?;
-    // Estrin evaluation of degree-6 Taylor polynomial on [-ln2/2, ln2/2] (3 FMA levels)
+    let f1 = k.fma(module, builder, neg_n, k.fp_c(LN2_HI), xc)?;
+    let f = k.fma(module, builder, neg_n, k.fp_c(LN2_LO), f1)?;
     let f2 = LLVMBuildFMul(builder, f, f, c"f2".as_ptr());
     let f4 = LLVMBuildFMul(builder, f2, f2, c"f4".as_ptr());
-    let e01 = LLVMBuildFAdd(builder, f, f32_const(context, 1.0), c"e01".as_ptr());
-    let e23 = f32_fma(
-        context,
+    let e01 = LLVMBuildFAdd(builder, f, k.fp_c(1.0), c"e01".as_ptr());
+    let e23 = k.fma(module, builder, k.fp_c(1.666_666_716_3e-1), f, k.fp_c(0.5))?;
+    let e45 = k.fma(
         module,
         builder,
-        f32_const(context, 1.666_666_716_3e-1),
+        k.fp_c(8.333_333_768e-3),
         f,
-        f32_const(context, 0.5),
+        k.fp_c(4.166_666_790_8e-2),
     )?;
-    let e45 = f32_fma(
-        context,
+    let e67 = k.fma(
         module,
         builder,
-        f32_const(context, 8.333_333_768e-3),
+        k.fp_c(1.984_127_011_4e-4),
         f,
-        f32_const(context, 4.166_666_790_8e-2),
+        k.fp_c(1.388_888_922_5e-3),
     )?;
-    let e67 = f32_fma(
-        context,
-        module,
-        builder,
-        f32_const(context, 1.984_127_011_4e-4),
-        f,
-        f32_const(context, 1.388_888_922_5e-3),
-    )?;
-    let e03 = f32_fma(context, module, builder, e23, f2, e01)?;
-    let e47 = f32_fma(context, module, builder, e67, f2, e45)?;
-    let p = f32_fma(context, module, builder, e47, f4, e03)?;
+    let e03 = k.fma(module, builder, e23, f2, e01)?;
+    let e47 = k.fma(module, builder, e67, f2, e45)?;
+    let p = k.fma(module, builder, e47, f4, e03)?;
     Ok(build_scale_pow2(context, builder, p, n, split_scale))
 }
 
@@ -680,8 +606,9 @@ unsafe fn build_exp_fast_core(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let lo = f32_const(context, -87.336_544_75);
-    let hi = f32_const(context, 88.722_839_05);
+    let k = FpKind::of(context, x);
+    let lo = k.fp_c(-87.336_544_75);
+    let hi = k.fp_c(88.722_839_05);
     let gt_lo = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealOGT,
@@ -706,7 +633,7 @@ unsafe fn build_exp_fast_core(
         lo,
         c"u".as_ptr(),
     );
-    res = LLVMBuildSelect(builder, under, f32_const(context, 0.0), res, c"ru".as_ptr());
+    res = LLVMBuildSelect(builder, under, k.fp_c(0.0), res, c"ru".as_ptr());
     let over = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealOGE,
@@ -714,13 +641,7 @@ unsafe fn build_exp_fast_core(
         hi,
         c"o".as_ptr(),
     );
-    res = LLVMBuildSelect(
-        builder,
-        over,
-        f32_const(context, f64::INFINITY),
-        res,
-        c"ro".as_ptr(),
-    );
+    res = LLVMBuildSelect(builder, over, k.fp_c(f64::INFINITY), res, c"ro".as_ptr());
     let is_nan = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealUNO,
@@ -737,44 +658,35 @@ unsafe fn build_exp2_poly_and_scale(
     builder: LLVMBuilderRef,
     xc: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let n = f32_intrinsic_1(context, module, builder, "llvm.rint.f32", xc)?;
+    let k = FpKind::of(context, xc);
+    let n = k.unary(module, builder, "llvm.rint", xc)?;
     let f = LLVMBuildFSub(builder, xc, n, c"f".as_ptr());
     let f2 = LLVMBuildFMul(builder, f, f, c"f2".as_ptr());
     let f4 = LLVMBuildFMul(builder, f2, f2, c"f4".as_ptr());
-    let e01 = f32_fma(
-        context,
+    let e01 = k.fma(
         module,
         builder,
-        f32_const(context, std::f64::consts::LN_2),
+        k.fp_c(std::f64::consts::LN_2),
         f,
-        f32_const(context, 1.0),
+        k.fp_c(1.0),
     )?;
-    let e23 = f32_fma(
-        context,
+    let e23 = k.fma(
         module,
         builder,
-        f32_const(context, 5.550_332_471_162_809e-2),
+        k.fp_c(5.550_332_471_162_809e-2),
         f,
-        f32_const(context, 2.402_264_791_363_012e-1),
+        k.fp_c(2.402_264_791_363_012e-1),
     )?;
-    let e45 = f32_fma(
-        context,
+    let e45 = k.fma(
         module,
         builder,
-        f32_const(context, 1.339_887_440_266_574e-3),
+        k.fp_c(1.339_887_440_266_574e-3),
         f,
-        f32_const(context, 9.618_437_357_674_64e-3),
+        k.fp_c(9.618_437_357_674_64e-3),
     )?;
-    let e03 = f32_fma(context, module, builder, e23, f2, e01)?;
-    let e46 = f32_fma(
-        context,
-        module,
-        builder,
-        f32_const(context, 1.535_336_188_319_5e-4),
-        f2,
-        e45,
-    )?;
-    let p = f32_fma(context, module, builder, e46, f4, e03)?;
+    let e03 = k.fma(module, builder, e23, f2, e01)?;
+    let e46 = k.fma(module, builder, k.fp_c(1.535_336_188_319_5e-4), f2, e45)?;
+    let p = k.fma(module, builder, e46, f4, e03)?;
     Ok(build_scale_pow2(context, builder, p, n, true))
 }
 
@@ -784,8 +696,9 @@ unsafe fn build_exp2_fast_core(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let lo = f32_const(context, -126.0);
-    let hi = f32_const(context, 128.0);
+    let k = FpKind::of(context, x);
+    let lo = k.fp_c(-126.0);
+    let hi = k.fp_c(128.0);
     let gt_lo = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealOGT,
@@ -810,7 +723,7 @@ unsafe fn build_exp2_fast_core(
         lo,
         c"u".as_ptr(),
     );
-    res = LLVMBuildSelect(builder, under, f32_const(context, 0.0), res, c"ru".as_ptr());
+    res = LLVMBuildSelect(builder, under, k.fp_c(0.0), res, c"ru".as_ptr());
     let over = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealOGE,
@@ -818,13 +731,7 @@ unsafe fn build_exp2_fast_core(
         hi,
         c"o".as_ptr(),
     );
-    res = LLVMBuildSelect(
-        builder,
-        over,
-        f32_const(context, f64::INFINITY),
-        res,
-        c"ro".as_ptr(),
-    );
+    res = LLVMBuildSelect(builder, over, k.fp_c(f64::INFINITY), res, c"ro".as_ptr());
     let is_nan = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealUNO,
@@ -846,76 +753,9 @@ unsafe fn build_tanh_core(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let fp_ty = LLVMTypeOf(x);
-    let is_vec = LLVMGetTypeKind(fp_ty) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind;
-    let lanes = if is_vec { LLVMGetVectorSize(fp_ty) } else { 0 };
-    let i32_scalar = LLVMInt32TypeInContext(context);
-    let int_ty = if is_vec {
-        LLVMVectorType(i32_scalar, lanes)
-    } else {
-        i32_scalar
-    };
-    let suffix = if is_vec {
-        format!("v{lanes}f32")
-    } else {
-        "f32".to_owned()
-    };
-
-    let fp_c = |v: f64| -> LLVMValueRef {
-        let s = f32_const(context, v);
-        if is_vec {
-            let mut elts = vec![s; lanes as usize];
-            LLVMConstVector(elts.as_mut_ptr(), lanes)
-        } else {
-            s
-        }
-    };
-    let int_c = |v: u64| -> LLVMValueRef {
-        let s = LLVMConstInt(i32_scalar, v, 0);
-        if is_vec {
-            let mut elts = vec![s; lanes as usize];
-            LLVMConstVector(elts.as_mut_ptr(), lanes)
-        } else {
-            s
-        }
-    };
-    let unary = |base: &str, arg: LLVMValueRef| -> Result<LLVMValueRef, MirCodegenError> {
-        let name = format!("{base}.{suffix}");
-        let mut params = [fp_ty];
-        let fn_ty = LLVMFunctionType(fp_ty, params.as_mut_ptr(), 1, 0);
-        let f = ensure_named_function(module, &name, fn_ty)?;
-        let mut args = [arg];
-        Ok(LLVMBuildCall2(
-            builder,
-            fn_ty,
-            f,
-            args.as_mut_ptr(),
-            1,
-            c"i1".as_ptr(),
-        ))
-    };
-    let fma = |a: LLVMValueRef,
-               b: LLVMValueRef,
-               c: LLVMValueRef|
-     -> Result<LLVMValueRef, MirCodegenError> {
-        let name = format!("llvm.fma.{suffix}");
-        let mut params = [fp_ty, fp_ty, fp_ty];
-        let fn_ty = LLVMFunctionType(fp_ty, params.as_mut_ptr(), 3, 0);
-        let f = ensure_named_function(module, &name, fn_ty)?;
-        let mut args = [a, b, c];
-        Ok(LLVMBuildCall2(
-            builder,
-            fn_ty,
-            f,
-            args.as_mut_ptr(),
-            3,
-            c"fma".as_ptr(),
-        ))
-    };
-
-    let a = unary("llvm.fabs", x)?;
-    // For |x| >= 10, tanh(|x|) == 1.0f to full 24-bit precision.
-    let c10 = fp_c(10.0);
+    let k = FpKind::of(context, x);
+    let a = k.unary(module, builder, "llvm.fabs", x)?;
+    let c10 = k.fp_c(10.0);
     let lt10 = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealOLT,
@@ -925,52 +765,63 @@ unsafe fn build_tanh_core(
     );
     let ac = LLVMBuildSelect(builder, lt10, a, c10, c"ac".as_ptr());
 
-    // z = -2 * ac in [-20, 0]; n = rint(z / ln2) = rint(ac * (-2 / ln2)) in [-29, 0].
-    let z = LLVMBuildFMul(builder, ac, fp_c(-2.0), c"z".as_ptr());
-    let n_raw = LLVMBuildFMul(builder, ac, fp_c(-2.885_390_043_258_667), c"nraw".as_ptr());
-    let n = unary("llvm.rint", n_raw)?;
+    let z = LLVMBuildFMul(builder, ac, k.fp_c(-2.0), c"z".as_ptr());
+    let n_raw = LLVMBuildFMul(
+        builder,
+        ac,
+        k.fp_c(-2.885_390_043_258_667),
+        c"nraw".as_ptr(),
+    );
+    let n = k.unary(module, builder, "llvm.rint", n_raw)?;
     let neg_n = LLVMBuildFNeg(builder, n, c"nn".as_ptr());
-    let r = fma(neg_n, fp_c(0.693_147_182_464_599_6), z)?;
+    let r = k.fma(module, builder, neg_n, k.fp_c(0.693_147_182_464_599_6), z)?;
 
-    // Estrin degree-6 polynomial for expm1(r) = r + r^2 * P(r).
     let r2 = LLVMBuildFMul(builder, r, r, c"r2".as_ptr());
     let r4 = LLVMBuildFMul(builder, r2, r2, c"r4".as_ptr());
-    let c01 = fma(r, fp_c(0.166_666_671_633_720_4), fp_c(0.5))?;
-    let c23 = fma(
+    let c01 = k.fma(
+        module,
+        builder,
         r,
-        fp_c(0.008_333_333_767_950_535),
-        fp_c(0.041_666_667_908_430_1),
+        k.fp_c(0.166_666_671_633_720_4),
+        k.fp_c(0.5),
     )?;
-    let c45 = fma(
+    let c23 = k.fma(
+        module,
+        builder,
         r,
-        fp_c(0.000_198_412_701_138_295_23),
-        fp_c(0.001_388_888_922_519_981_9),
+        k.fp_c(0.008_333_333_767_950_535),
+        k.fp_c(0.041_666_667_908_430_1),
     )?;
-    let p03 = fma(r2, c23, c01)?;
-    let p = fma(r4, c45, p03)?;
-    let em1 = fma(r2, p, r)?;
+    let c45 = k.fma(
+        module,
+        builder,
+        r,
+        k.fp_c(0.000_198_412_701_138_295_23),
+        k.fp_c(0.001_388_888_922_519_981_9),
+    )?;
+    let p03 = k.fma(module, builder, r2, c23, c01)?;
+    let p = k.fma(module, builder, r4, c45, p03)?;
+    let em1 = k.fma(module, builder, r2, p, r)?;
 
-    // Exact 2^n via IEEE float-to-bias trick: n + (127 + 2^23) puts (n + 127) in low 8 bits.
-    let nb = LLVMBuildFAdd(builder, n, fp_c(8_388_735.0), c"nb".as_ptr());
-    let nb_bits = LLVMBuildBitCast(builder, nb, int_ty, c"f2u".as_ptr());
-    let wb = LLVMBuildShl(builder, nb_bits, int_c(23), c"wb".as_ptr());
-    let w = LLVMBuildBitCast(builder, wb, fp_ty, c"u2f".as_ptr());
+    let nb = LLVMBuildFAdd(builder, n, k.fp_c(8_388_735.0), c"nb".as_ptr());
+    let wb = LLVMBuildShl(builder, k.to_bits(builder, nb), k.int_c(23), c"wb".as_ptr());
+    let w = k.bits_to_fp(builder, wb);
 
-    let wm1 = LLVMBuildFSub(builder, w, fp_c(1.0), c"wm1".as_ptr());
-    let ez = fma(em1, w, wm1)?;
-    // Use `0.0 - ez` (never `-0.0` at `x = +0.0`) so ORing `sign(x)` preserves `+/-0.0`.
-    let num = LLVMBuildFSub(builder, fp_c(0.0), ez, c"num".as_ptr());
-    let den = LLVMBuildFAdd(builder, ez, fp_c(2.0), c"den".as_ptr());
+    let wm1 = LLVMBuildFSub(builder, w, k.fp_c(1.0), c"wm1".as_ptr());
+    let ez = k.fma(module, builder, em1, w, wm1)?;
+    let num = LLVMBuildFSub(builder, k.fp_c(0.0), ez, c"num".as_ptr());
+    let den = LLVMBuildFAdd(builder, ez, k.fp_c(2.0), c"den".as_ptr());
     let mag = LLVMBuildFDiv(builder, num, den, c"mag".as_ptr());
 
-    let x_bits = LLVMBuildBitCast(builder, x, int_ty, c"xf2u".as_ptr());
-    let sign = LLVMBuildAnd(builder, x_bits, int_c(0x8000_0000), c"xs".as_ptr());
-    let mag_bits = LLVMBuildBitCast(builder, mag, int_ty, c"mf2u".as_ptr());
-    let signed = LLVMBuildBitCast(
+    let sign = LLVMBuildAnd(
         builder,
-        LLVMBuildOr(builder, mag_bits, sign, c"sgn".as_ptr()),
-        fp_ty,
-        c"u2f".as_ptr(),
+        k.to_bits(builder, x),
+        k.int_c(0x8000_0000),
+        c"xs".as_ptr(),
+    );
+    let signed = k.bits_to_fp(
+        builder,
+        LLVMBuildOr(builder, k.to_bits(builder, mag), sign, c"sgn".as_ptr()),
     );
     let is_nan = LLVMBuildFCmp(
         builder,
@@ -994,76 +845,59 @@ unsafe fn build_log_poly(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
-    let i32_ty = LLVMInt32TypeInContext(context);
-    let f32_ty = LLVMFloatTypeInContext(context);
-    let xi = f32_to_bits(context, builder, x);
-    let sq_half = LLVMConstInt(i32_ty, 0x3f35_04f3, 0);
+    let k = FpKind::of(context, x);
+    let xi = k.to_bits(builder, x);
+    let sq_half = k.int_c(0x3f35_04f3);
     let diff = LLVMBuildSub(builder, xi, sq_half, c"diff".as_ptr());
-    let e = LLVMBuildAShr(builder, diff, LLVMConstInt(i32_ty, 23, 0), c"e".as_ptr());
+    let e = LLVMBuildAShr(builder, diff, k.int_c(23), c"e".as_ptr());
     let m_bits = LLVMBuildAdd(
         builder,
-        LLVMBuildAnd(
-            builder,
-            diff,
-            LLVMConstInt(i32_ty, 0x007f_ffff, 0),
-            c"mb".as_ptr(),
-        ),
+        LLVMBuildAnd(builder, diff, k.int_c(0x007f_ffff), c"mb".as_ptr()),
         sq_half,
         c"m".as_ptr(),
     );
-    let m = bits_to_f32(context, builder, m_bits);
-    let f = LLVMBuildFSub(builder, m, f32_const(context, 1.0), c"f".as_ptr());
+    let m = k.bits_to_fp(builder, m_bits);
+    let f = LLVMBuildFSub(builder, m, k.fp_c(1.0), c"f".as_ptr());
     let f2 = LLVMBuildFMul(builder, f, f, c"f2".as_ptr());
     let f4 = LLVMBuildFMul(builder, f2, f2, c"f4".as_ptr());
     let f8 = LLVMBuildFMul(builder, f4, f4, c"f8".as_ptr());
-    let l01 = f32_fma(
-        context,
+    let l01 = k.fma(module, builder, k.fp_c(0.333_333_311_74), f, k.fp_c(-0.5))?;
+    let l23 = k.fma(
         module,
         builder,
-        f32_const(context, 0.333_333_311_74),
+        k.fp_c(0.200_007_147_65),
         f,
-        f32_const(context, -0.5),
+        k.fp_c(-0.249_999_939_93),
     )?;
-    let l23 = f32_fma(
-        context,
+    let l45 = k.fma(
         module,
         builder,
-        f32_const(context, 0.200_007_147_65),
+        k.fp_c(0.142_493_227_87),
         f,
-        f32_const(context, -0.249_999_939_93),
+        k.fp_c(-0.166_680_576_65),
     )?;
-    let l45 = f32_fma(
-        context,
+    let l67 = k.fma(
         module,
         builder,
-        f32_const(context, 0.142_493_227_87),
+        k.fp_c(0.116_769_987_4),
         f,
-        f32_const(context, -0.166_680_576_65),
+        k.fp_c(-0.124_201_408_46),
     )?;
-    let l67 = f32_fma(
-        context,
+    let l89 = k.fma(
         module,
         builder,
-        f32_const(context, 0.116_769_987_4),
+        k.fp_c(0.070_376_836_292),
         f,
-        f32_const(context, -0.124_201_408_46),
+        k.fp_c(-0.115_146_103_1),
     )?;
-    let l89 = f32_fma(
-        context,
-        module,
-        builder,
-        f32_const(context, 0.070_376_836_292),
-        f,
-        f32_const(context, -0.115_146_103_1),
-    )?;
-    let l03 = f32_fma(context, module, builder, l23, f2, l01)?;
-    let l47 = f32_fma(context, module, builder, l67, f2, l45)?;
-    let l07 = f32_fma(context, module, builder, l47, f4, l03)?;
-    let p = f32_fma(context, module, builder, l89, f8, l07)?;
-    let y = f32_fma(context, module, builder, p, f2, f)?;
-    let ef = LLVMBuildSIToFP(builder, e, f32_ty, c"ef".as_ptr());
-    let y = f32_fma(context, module, builder, ef, f32_const(context, LN2_LO), y)?;
-    f32_fma(context, module, builder, ef, f32_const(context, LN2_HI), y)
+    let l03 = k.fma(module, builder, l23, f2, l01)?;
+    let l47 = k.fma(module, builder, l67, f2, l45)?;
+    let l07 = k.fma(module, builder, l47, f4, l03)?;
+    let p = k.fma(module, builder, l89, f8, l07)?;
+    let y = k.fma(module, builder, p, f2, f)?;
+    let ef = LLVMBuildSIToFP(builder, e, k.fp_ty, c"ef".as_ptr());
+    let y = k.fma(module, builder, ef, k.fp_c(LN2_LO), y)?;
+    k.fma(module, builder, ef, k.fp_c(LN2_HI), y)
 }
 
 unsafe fn build_log_fast_core(
@@ -1072,18 +906,19 @@ unsafe fn build_log_fast_core(
     builder: LLVMBuilderRef,
     x: LLVMValueRef,
 ) -> Result<LLVMValueRef, MirCodegenError> {
+    let k = FpKind::of(context, x);
     let mut res = build_log_poly(context, module, builder, x)?;
     let is_zero = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealOEQ,
         x,
-        f32_const(context, 0.0),
+        k.fp_c(0.0),
         c"iz".as_ptr(),
     );
     res = LLVMBuildSelect(
         builder,
         is_zero,
-        f32_const(context, f64::NEG_INFINITY),
+        k.fp_c(f64::NEG_INFINITY),
         res,
         c"lz".as_ptr(),
     );
@@ -1091,30 +926,18 @@ unsafe fn build_log_fast_core(
         builder,
         LLVMRealPredicate::LLVMRealOLT,
         x,
-        f32_const(context, 0.0),
+        k.fp_c(0.0),
         c"in".as_ptr(),
     );
-    res = LLVMBuildSelect(
-        builder,
-        is_neg,
-        f32_const(context, f64::NAN),
-        res,
-        c"ln".as_ptr(),
-    );
+    res = LLVMBuildSelect(builder, is_neg, k.fp_c(f64::NAN), res, c"ln".as_ptr());
     let is_inf = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealOEQ,
         x,
-        f32_const(context, f64::INFINITY),
+        k.fp_c(f64::INFINITY),
         c"ii".as_ptr(),
     );
-    res = LLVMBuildSelect(
-        builder,
-        is_inf,
-        f32_const(context, f64::INFINITY),
-        res,
-        c"li".as_ptr(),
-    );
+    res = LLVMBuildSelect(builder, is_inf, k.fp_c(f64::INFINITY), res, c"li".as_ptr());
     let is_nan = LLVMBuildFCmp(
         builder,
         LLVMRealPredicate::LLVMRealUNO,
@@ -1129,7 +952,7 @@ unsafe fn get_or_build_unary_helper(
     context: LLVMContextRef,
     module: LLVMModuleRef,
     name: &str,
-    has_hw_fma: bool,
+    ty: LLVMTypeRef,
     build_body: impl FnOnce(
         LLVMContextRef,
         LLVMModuleRef,
@@ -1138,9 +961,8 @@ unsafe fn get_or_build_unary_helper(
         LLVMValueRef,
     ) -> Result<LLVMValueRef, MirCodegenError>,
 ) -> Result<(LLVMValueRef, LLVMTypeRef), MirCodegenError> {
-    let f32_ty = LLVMFloatTypeInContext(context);
-    let mut params = [f32_ty];
-    let fn_ty = LLVMFunctionType(f32_ty, params.as_mut_ptr(), 1, 0);
+    let mut params = [ty];
+    let fn_ty = LLVMFunctionType(ty, params.as_mut_ptr(), 1, 0);
     let cname = cstr(name)?;
     let mut helper = LLVMGetNamedFunction(module, cname.as_ptr());
     if helper.is_null() {
@@ -1166,45 +988,12 @@ unsafe fn get_or_build_unary_helper(
         let res = build_body(context, module, b, helper, LLVMGetParam(helper, 0))?;
         LLVMBuildRet(b, res);
         LLVMDisposeBuilder(b);
-        if !has_hw_fma {
-            lower_helper_fmas_for_no_hw_fma(context, helper);
-        }
     }
     Ok((helper, fn_ty))
 }
 
-/// Replace `llvm.fma.f32` calls inside a fast-math helper body with separate
-/// `fmul fast` + `fadd fast` on targets without hardware FMA so LLVM never emits
-/// software `fmaf` libcalls.
-unsafe fn lower_helper_fmas_for_no_hw_fma(context: LLVMContextRef, helper: LLVMValueRef) {
-    let builder = LLVMCreateBuilderInContext(context);
-    let mut bb = LLVMGetFirstBasicBlock(helper);
-    while !bb.is_null() {
-        let mut inst = LLVMGetFirstInstruction(bb);
-        while !inst.is_null() {
-            let next = LLVMGetNextInstruction(inst);
-            if LLVMGetInstructionOpcode(inst) == llvm_sys::LLVMOpcode::LLVMCall
-                && fn_name(LLVMGetCalledValue(inst)) == "llvm.fma.f32"
-            {
-                LLVMPositionBuilderBefore(builder, inst);
-                let a = LLVMGetOperand(inst, 0);
-                let b = LLVMGetOperand(inst, 1);
-                let c = LLVMGetOperand(inst, 2);
-                let mul = LLVMBuildFMul(builder, a, b, c"fm".as_ptr());
-                LLVMSetFastMathFlags(mul, llvm_sys::LLVMFastMathAll);
-                let add = LLVMBuildFAdd(builder, mul, c, c"fa".as_ptr());
-                LLVMSetFastMathFlags(add, llvm_sys::LLVMFastMathAll);
-                LLVMReplaceAllUsesWith(inst, add);
-                LLVMInstructionEraseFromParent(inst);
-            }
-            inst = next;
-        }
-        bb = LLVMGetNextBasicBlock(bb);
-    }
-    LLVMDisposeBuilder(builder);
-}
-
-/// Emit an `alwaysinline` branchless FMA `f32` math call under `--fast-math`.
+/// Emit an `alwaysinline` branchless `f32` math call under `--fast-math` for
+/// hardware-FMA + hardware-rounding targets without an embedded vector-math library.
 pub(super) unsafe fn emit_fast_f32_intrinsic(
     context: LLVMContextRef,
     module: LLVMModuleRef,
@@ -1212,15 +1001,15 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
     intrinsic: onda_mir::Intrinsic,
     mir_args: &[onda_mir::Value],
     lowered: &[LLVMValueRef],
-    has_hw_fma: bool,
 ) -> Result<Option<LLVMValueRef>, MirCodegenError> {
+    let f32_ty = LLVMFloatTypeInContext(context);
     match intrinsic {
         onda_mir::Intrinsic::Sin => {
             let (f, ty) = get_or_build_unary_helper(
                 context,
                 module,
                 "__onda_fast_sin_f32",
-                has_hw_fma,
+                f32_ty,
                 |ctx, m, b, _, x| build_sin_core(ctx, m, b, x, false),
             )?;
             let mut a = [lowered[0]];
@@ -1238,7 +1027,7 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
                 context,
                 module,
                 "__onda_fast_cos_f32",
-                has_hw_fma,
+                f32_ty,
                 |ctx, m, b, _, x| build_cos_core(ctx, m, b, x),
             )?;
             let mut a = [lowered[0]];
@@ -1256,7 +1045,7 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
                 context,
                 module,
                 "__onda_fast_tan_f32",
-                has_hw_fma,
+                f32_ty,
                 |ctx, m, b, _, x| build_tan_core(ctx, m, b, x, false),
             )?;
             let mut a = [lowered[0]];
@@ -1274,7 +1063,7 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
                 context,
                 module,
                 "__onda_fast_tanh_f32",
-                has_hw_fma,
+                f32_ty,
                 |ctx, m, b, _, x| build_tanh_core(ctx, m, b, x),
             )?;
             let mut a = [lowered[0]];
@@ -1292,7 +1081,7 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
                 context,
                 module,
                 "__onda_fast_exp_f32",
-                has_hw_fma,
+                f32_ty,
                 |ctx, m, b, _, x| build_exp_fast_core(ctx, m, b, x),
             )?;
             let mut a = [lowered[0]];
@@ -1310,7 +1099,7 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
                 context,
                 module,
                 "__onda_fast_log_f32",
-                has_hw_fma,
+                f32_ty,
                 |ctx, m, b, _, x| build_log_fast_core(ctx, m, b, x),
             )?;
             let mut a = [lowered[0]];
@@ -1337,7 +1126,7 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
                 let mul = LLVMBuildFMul(
                     builder,
                     lowered[1],
-                    f32_const(context, log2_base),
+                    LLVMConstReal(f32_ty, log2_base),
                     c"pow_exp".as_ptr(),
                 );
                 LLVMSetFastMathFlags(mul, llvm_sys::LLVMFastMathAll);
@@ -1347,7 +1136,7 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
                 context,
                 module,
                 "__onda_fast_exp2_f32",
-                has_hw_fma,
+                f32_ty,
                 |ctx, m, b, _, x| build_exp2_fast_core(ctx, m, b, x),
             )?;
             let mut a = [arg];
@@ -1364,74 +1153,456 @@ pub(super) unsafe fn emit_fast_f32_intrinsic(
     }
 }
 
-/// Build an MPFR-compliant inline `f32` helper for branchless scalar `tanhf`.
+/// Branchless packed `<2 x double>` `[6/6]` Padé rational kernel for scalar
+/// `f32` `tanh(x)`:
+///   - Pure-FP tiny-value fast exit (`|x| < 2^-12`, `fabs` + `fcmp olt`):
+///     since `|x|^3 / 3 < 2^-37 < 2^-24 * |x|`, `tanh(x) == x` within `< 0.5 ULP`
+///     (bit-exact on `±0.0` and all subnormals), keeping quiet/silent feedback
+///     loops at ~3-cycle FP latency without XMM/GPR domain crossings or `fdiv`.
+///   - Evaluates `[P(x^2), Q(x^2)]` side-by-side in one 128-bit `<2 x double>`
+///     register (6 packed `llvm.fma.v2f64` instructions, 6 vector constants),
+///     multiplies lane 0 by `x`, narrows both lanes with a single
+///     `fptrunc <2 x double> to <2 x float>` (`vcvtpd2ps` / `fcvtn`), and divides
+///     with scalar `fdiv float` (`vdivss` / `fdiv s`).
+///   - Pure FP/SIMD `fabs` + `copysign` + `fcmp`/`select` saturates `|x| > 8.625`
+///     and `±Inf` to `copysign(1.0f, x)` and preserves `NaN` branchlessly in
+///     parallel with the Padé pipeline (zero saturation mispredictions, zero
+///     XMM/GPR domain crossings).
+///   - Exhaustively verified across all `2^32` `f32` inputs: `<= 2 ULP`, zero
+///     out-of-range values (`|tanh(x)| <= 1.0`), bit-exact on `±0.0`, subnormals,
+///     `±Inf`, `NaN`.
+unsafe fn build_tanh_pade_v2f64_body(
+    context: LLVMContextRef,
+    module: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    helper: LLVMValueRef,
+    x: LLVMValueRef,
+) -> Result<LLVMValueRef, MirCodegenError> {
+    let f32_ty = LLVMFloatTypeInContext(context);
+    let f64_ty = LLVMDoubleTypeInContext(context);
+    let i32_ty = LLVMInt32TypeInContext(context);
+    let v2f64_ty = LLVMVectorType(f64_ty, 2);
+    let v2f32_ty = LLVMVectorType(f32_ty, 2);
+
+    let entry_bb = LLVMGetInsertBlock(builder);
+    let pade_bb = LLVMAppendBasicBlockInContext(context, helper, c"tanh.pade".as_ptr());
+    let done_bb = LLVMAppendBasicBlockInContext(context, helper, c"tanh.done".as_ptr());
+
+    // Pure-FP fast exit for quiet/subnormal inputs (`|x| < 2^-12`). Ordered
+    // `olt` routes `NaN` into `tanh.pade`, where `is_nan` preserves it.
+    let kf = FpKind::of(context, x);
+    let ax = kf.unary(module, builder, "llvm.fabs", x)?;
+    let is_tiny = LLVMBuildFCmp(
+        builder,
+        LLVMRealPredicate::LLVMRealOLT,
+        ax,
+        LLVMConstReal(f32_ty, 2.0_f64.powi(-12)),
+        c"t.tiny".as_ptr(),
+    );
+    let tiny_br = LLVMBuildCondBr(builder, is_tiny, done_bb, pade_bb);
+    // Favor Padé fallthrough layout while keeping both paths warm for BFI.
+    set_branch_weights(context, tiny_br, 1, 15);
+
+    LLVMPositionBuilderAtEnd(builder, pade_bb);
+    let v2d = |a: f64, b: f64| -> LLVMValueRef {
+        let mut elts = [LLVMConstReal(f64_ty, a), LLVMConstReal(f64_ty, b)];
+        LLVMConstVector(elts.as_mut_ptr(), 2)
+    };
+
+    // Packed `<2 x double>` `[6/6]` Padé rational evaluation.
+    let xd = LLVMBuildFPExt(builder, x, f64_ty, c"t.xd".as_ptr());
+    let u_s = LLVMBuildFMul(builder, xd, xd, c"t.us".as_ptr());
+    let u0 = LLVMBuildInsertElement(
+        builder,
+        LLVMGetPoison(v2f64_ty),
+        u_s,
+        LLVMConstInt(i32_ty, 0, 0),
+        c"t.u0".as_ptr(),
+    );
+    let mut splat_mask = [LLVMConstInt(i32_ty, 0, 0), LLVMConstInt(i32_ty, 0, 0)];
+    let u = LLVMBuildShuffleVector(
+        builder,
+        u0,
+        LLVMGetPoison(v2f64_ty),
+        LLVMConstVector(splat_mask.as_mut_ptr(), 2),
+        c"t.u".as_ptr(),
+    );
+    let k2d = FpKind::of(context, u);
+    let u2 = LLVMBuildFMul(builder, u, u, c"t.u2".as_ptr());
+    let u4 = LLVMBuildFMul(builder, u2, u2, c"t.u4".as_ptr());
+
+    // Exact normalized depth-13 [6/6] Padé coefficients packed as <p_k, q_k>.
+    let pq01 = k2d.fma(
+        module,
+        builder,
+        v2d(1.466_666_666_666_666_7e-1, 4.8e-1),
+        u,
+        v2d(1.0, 1.0),
+    )?;
+    let pq23 = k2d.fma(
+        module,
+        builder,
+        v2d(6.625_258_799_171_843e-5, 6.625_258_799_171_842e-4),
+        u,
+        v2d(5.217_391_304_347_826_5e-3, 3.188_405_797_101_449e-2),
+    )?;
+    let pq45 = k2d.fma(
+        module,
+        builder,
+        v2d(5.179_706_350_792_634e-10, 1.519_380_529_565_839_3e-8),
+        u,
+        v2d(3.228_683_625_327_408_6e-7, 5.230_467_473_030_402e-6),
+    )?;
+    let pq03 = k2d.fma(module, builder, pq23, u2, pq01)?;
+    let pq46 = k2d.fma(
+        module,
+        builder,
+        v2d(1.264_885_555_749_117e-13, 1.151_045_855_731_696_6e-11),
+        u2,
+        pq45,
+    )?;
+    let pq = k2d.fma(module, builder, pq46, u4, pq03)?;
+
+    let mut scale_elts = [LLVMGetPoison(f64_ty), LLVMConstReal(f64_ty, 1.0)];
+    let scale = LLVMBuildInsertElement(
+        builder,
+        LLVMConstVector(scale_elts.as_mut_ptr(), 2),
+        xd,
+        LLVMConstInt(i32_ty, 0, 0),
+        c"t.x1".as_ptr(),
+    );
+    let pqx = LLVMBuildFMul(builder, pq, scale, c"t.pqx".as_ptr());
+    let pqf = LLVMBuildFPTrunc(builder, pqx, v2f32_ty, c"t.pqf".as_ptr());
+    let num = LLVMBuildExtractElement(builder, pqf, LLVMConstInt(i32_ty, 0, 0), c"t.num".as_ptr());
+    let den = LLVMBuildExtractElement(builder, pqf, LLVMConstInt(i32_ty, 1, 0), c"t.den".as_ptr());
+    let pade_res = LLVMBuildFDiv(builder, num, den, c"t.div".as_ptr());
+
+    // Branchless saturation / NaN edge handling executed in parallel in FP/SIMD.
+    // `8.625f`: max_ulp = 2, oob = 0 across all f32 inputs.
+    let is_sat_or_nan = LLVMBuildFCmp(
+        builder,
+        LLVMRealPredicate::LLVMRealUGT,
+        ax,
+        LLVMConstReal(f32_ty, 8.625),
+        c"t.oor".as_ptr(),
+    );
+    let is_nan = LLVMBuildFCmp(
+        builder,
+        LLVMRealPredicate::LLVMRealUNO,
+        x,
+        x,
+        c"t.nan".as_ptr(),
+    );
+    let mut copysign_params = [f32_ty, f32_ty];
+    let copysign_ty = LLVMFunctionType(f32_ty, copysign_params.as_mut_ptr(), 2, 0);
+    let copysign_fn = ensure_named_function(module, "llvm.copysign.f32", copysign_ty)?;
+    let mut copysign_args = [LLVMConstReal(f32_ty, 1.0), x];
+    let sat = LLVMBuildCall2(
+        builder,
+        copysign_ty,
+        copysign_fn,
+        copysign_args.as_mut_ptr(),
+        2,
+        c"t.sat".as_ptr(),
+    );
+    let edge_res = LLVMBuildSelect(builder, is_nan, x, sat, c"t.edge".as_ptr());
+    let full_res = LLVMBuildSelect(
+        builder,
+        is_sat_or_nan,
+        edge_res,
+        pade_res,
+        c"t.full".as_ptr(),
+    );
+    LLVMBuildBr(builder, done_bb);
+
+    LLVMPositionBuilderAtEnd(builder, done_bb);
+    let phi = LLVMBuildPhi(builder, f32_ty, c"tanh".as_ptr());
+    let mut vals = [x, full_res];
+    let mut bbs = [entry_bb, pade_bb];
+    LLVMAddIncoming(phi, vals.as_mut_ptr(), bbs.as_mut_ptr(), 2);
+    Ok(phi)
+}
+
+/// Build a branchless inline <= 2 ULP `f32` helper for scalar `tanhf` (packed
+/// `<2 x double>` `[6/6]` Padé rational evaluation + parallel FP saturation).
 unsafe fn build_checked_scalar_tanh(
     context: LLVMContextRef,
     module: LLVMModuleRef,
 ) -> Result<(LLVMValueRef, LLVMTypeRef), MirCodegenError> {
+    let f32_ty = LLVMFloatTypeInContext(context);
     get_or_build_unary_helper(
         context,
         module,
         "__onda_exact_tanh_f32",
-        true,
-        |ctx, m, b, _, x| build_tanh_core(ctx, m, b, x),
+        f32_ty,
+        |ctx, m, b, h, x| build_tanh_pade_v2f64_body(ctx, m, b, h, x),
     )
 }
 
-/// Replace surviving scalar `f32` `tanhf` calls after `O3` + SLEEF linking with
-/// the branchless MPFR-compliant inline FMA kernel (keeping `@Sleef_*` intact)
-/// on targets with hardware FMA.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SleefFastOp {
+    Sin,
+    Cos,
+    Tan,
+    Tanh,
+    Exp,
+    Exp2,
+    Log,
+}
+
+unsafe fn build_sleef_fast_op(
+    context: LLVMContextRef,
+    module: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    op: SleefFastOp,
+    x: LLVMValueRef,
+) -> Result<LLVMValueRef, MirCodegenError> {
+    match op {
+        SleefFastOp::Sin => build_sin_core(context, module, builder, x, false),
+        SleefFastOp::Cos => build_cos_core(context, module, builder, x),
+        SleefFastOp::Tan => build_tan_core(context, module, builder, x, false),
+        SleefFastOp::Tanh => build_tanh_core(context, module, builder, x),
+        SleefFastOp::Exp => build_exp_fast_core(context, module, builder, x),
+        SleefFastOp::Exp2 => build_exp2_fast_core(context, module, builder, x),
+        SleefFastOp::Log => build_log_fast_core(context, module, builder, x),
+    }
+}
+
+fn classify_sleef_f32_helper(name: &str, fast_math: bool) -> Option<SleefFastOp> {
+    let has_fma_isa = name.ends_with("avx2")
+        || name.ends_with("avx2128")
+        || name.ends_with("avx512f")
+        || name.ends_with("advsimd");
+    if !has_fma_isa {
+        return None;
+    }
+    // Linked `@Sleef_tanhf*` targets Onda's `u35` (<= 3.5 ULP) vector-math
+    // contract; `build_tanh_core` achieves <= 2.5 ULP with exact ±0.0,
+    // subnormal, ±Inf, and NaN semantics, so it is valid in all math modes.
+    if name.starts_with("Sleef_tanhf") {
+        return Some(SleefFastOp::Tanh);
+    }
+    if !fast_math {
+        return None;
+    }
+    if name.starts_with("Sleef_sinf") {
+        Some(SleefFastOp::Sin)
+    } else if name.starts_with("Sleef_cosf") {
+        Some(SleefFastOp::Cos)
+    } else if name.starts_with("Sleef_tanf") {
+        Some(SleefFastOp::Tan)
+    } else if name.starts_with("Sleef_expf") {
+        Some(SleefFastOp::Exp)
+    } else if name.starts_with("Sleef_exp2f") {
+        Some(SleefFastOp::Exp2)
+    } else if name.starts_with("Sleef_logf") {
+        Some(SleefFastOp::Log)
+    } else {
+        None
+    }
+}
+
+/// Rewrite paired vectorized `@Sleef_sinf*(v)` + `@Sleef_cosf*(v)`/`@Sleef_tanf*(v)`
+/// calls sharing the same vector operand `v` in a basic block so `sin(v)` uses
+/// the shared pi/2 Cody-Waite reduction (`build_sin_pi2_core`). After inlining
+/// and GVN, both vector trig calls share a single range reduction.
+unsafe fn fuse_vector_sleef_sincos_pairs(
+    context: LLVMContextRef,
+    module: LLVMModuleRef,
+    sin_helpers: &HashSet<LLVMValueRef>,
+    cos_tan_helpers: &HashSet<LLVMValueRef>,
+) -> Result<bool, MirCodegenError> {
+    if sin_helpers.is_empty() || cos_tan_helpers.is_empty() {
+        return Ok(false);
+    }
+    let mut pi2_helpers: HashMap<u32, (LLVMValueRef, LLVMTypeRef)> = HashMap::new();
+    let builder = LLVMCreateBuilderInContext(context);
+    let mut fused_any = false;
+
+    let mut function = LLVMGetFirstFunction(module);
+    while !function.is_null() {
+        if LLVMIsDeclaration(function) == 0 && !fn_name(function).starts_with("Sleef_") {
+            let mut bb = LLVMGetFirstBasicBlock(function);
+            while !bb.is_null() {
+                let mut paired_args: HashSet<LLVMValueRef> = HashSet::new();
+                let mut sin_calls: Vec<LLVMValueRef> = Vec::new();
+                let mut inst = LLVMGetFirstInstruction(bb);
+                while !inst.is_null() {
+                    if LLVMGetInstructionOpcode(inst) == llvm_sys::LLVMOpcode::LLVMCall {
+                        let callee = LLVMGetCalledValue(inst);
+                        if cos_tan_helpers.contains(&callee) {
+                            paired_args.insert(LLVMGetOperand(inst, 0));
+                        } else if sin_helpers.contains(&callee) {
+                            sin_calls.push(inst);
+                        }
+                    }
+                    inst = LLVMGetNextInstruction(inst);
+                }
+                for call in sin_calls {
+                    let arg = LLVMGetOperand(call, 0);
+                    if !paired_args.contains(&arg) {
+                        continue;
+                    }
+                    let vec_ty = LLVMTypeOf(arg);
+                    let lanes = LLVMGetVectorSize(vec_ty);
+                    let (helper, helper_ty) = if let Some(&pair) = pi2_helpers.get(&lanes) {
+                        pair
+                    } else {
+                        let name = format!("__onda_fast_sin_pi2_v{lanes}f32");
+                        let pair = get_or_build_unary_helper(
+                            context,
+                            module,
+                            &name,
+                            vec_ty,
+                            |ctx, m, b, _, x| build_sin_pi2_core(ctx, m, b, x),
+                        )?;
+                        pi2_helpers.insert(lanes, pair);
+                        pair
+                    };
+                    LLVMPositionBuilderBefore(builder, call);
+                    let dbg = LLVMInstructionGetDebugLoc(call);
+                    LLVMSetCurrentDebugLocation2(builder, dbg);
+                    let mut args = [arg];
+                    let replacement = LLVMBuildCall2(
+                        builder,
+                        helper_ty,
+                        helper,
+                        args.as_mut_ptr(),
+                        1,
+                        c"vsin_sc".as_ptr(),
+                    );
+                    let fmf = LLVMGetFastMathFlags(call);
+                    if fmf != 0 {
+                        LLVMSetFastMathFlags(replacement, fmf);
+                    }
+                    LLVMReplaceAllUsesWith(call, replacement);
+                    LLVMInstructionEraseFromParent(call);
+                    fused_any = true;
+                }
+                bb = LLVMGetNextBasicBlock(bb);
+            }
+        }
+        function = LLVMGetNextFunction(function);
+    }
+    LLVMDisposeBuilder(builder);
+    Ok(fused_any)
+}
+
+/// Upgrade linked hardware-FMA `@Sleef_*` vector helpers and surviving math
+/// calls (`tanhf` in default/fast mode; scalar & vector LLVM math intrinsics
+/// under `--fast-math`) after Stage 3 `O3` + SLEEF linking, then run a single
+/// `always-inline` + cleanup pass.
 pub(super) unsafe fn inline_surviving_scalar_math(
     module: LLVMModuleRef,
     target_machine: LLVMTargetMachineRef,
     opt_level: LLVMCodeGenOptLevel,
     tuning: super::target_tuning::TargetTuning,
+    fast_math: bool,
+    strict_math: bool,
 ) -> Result<(), MirCodegenError> {
-    if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone || !tuning.has_hw_fma() {
+    if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone || !tuning.supports_inline_math() {
         return Ok(());
     }
     let context = LLVMGetModuleContext(module);
     let f32_ty = LLVMFloatTypeInContext(context);
-    let mut targets: Vec<LLVMValueRef> = Vec::new();
-    let mut vec_tanh_helpers: Vec<LLVMValueRef> = Vec::new();
+    let mut scalar_tanh_decl: Option<LLVMValueRef> = None;
+    let mut fast_math_decls: Vec<(LLVMValueRef, SleefFastOp, LLVMTypeRef)> = Vec::new();
+    let mut vec_helpers: Vec<(LLVMValueRef, SleefFastOp)> = Vec::new();
+    let mut sin_helpers: HashSet<LLVMValueRef> = HashSet::new();
+    let mut cos_tan_helpers: HashSet<LLVMValueRef> = HashSet::new();
+
     let mut function = LLVMGetFirstFunction(module);
     while !function.is_null() {
         let name = fn_name(function);
         if LLVMIsDeclaration(function) != 0 && !LLVMGetFirstUse(function).is_null() {
-            if name == "tanhf" {
-                let sig = LLVMGlobalGetValueType(function);
-                if LLVMGetReturnType(sig) == f32_ty && LLVMCountParamTypes(sig) == 1 {
-                    targets.push(function);
-                }
-            }
-        } else if LLVMIsDeclaration(function) == 0
-            && name.starts_with("Sleef_tanhf")
-            && (name.ends_with("avx2")
-                || name.ends_with("avx2128")
-                || name.ends_with("avx512f")
-                || name.ends_with("advsimd"))
-        {
             let sig = LLVMGlobalGetValueType(function);
             let ret_ty = LLVMGetReturnType(sig);
-            if LLVMCountParamTypes(sig) == 1
-                && LLVMGetTypeKind(ret_ty) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind
-                && LLVMGetElementType(ret_ty) == f32_ty
-            {
-                vec_tanh_helpers.push(function);
+            if LLVMCountParamTypes(sig) == 1 {
+                if ret_ty == f32_ty {
+                    if !strict_math && name == "tanhf" {
+                        scalar_tanh_decl = Some(function);
+                    } else if fast_math {
+                        let op = match name.as_str() {
+                            "tanf" => Some(SleefFastOp::Tan),
+                            "exp2f" | "llvm.exp2.f32" => Some(SleefFastOp::Exp2),
+                            "expf" | "llvm.exp.f32" => Some(SleefFastOp::Exp),
+                            "logf" | "llvm.log.f32" => Some(SleefFastOp::Log),
+                            "sinf" | "llvm.sin.f32" => Some(SleefFastOp::Sin),
+                            "cosf" | "llvm.cos.f32" => Some(SleefFastOp::Cos),
+                            _ => None,
+                        };
+                        if let Some(op) = op {
+                            fast_math_decls.push((function, op, f32_ty));
+                        }
+                    }
+                } else if fast_math
+                    && LLVMGetTypeKind(ret_ty) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind
+                    && LLVMGetElementType(ret_ty) == f32_ty
+                {
+                    // LLVM's `LoopVectorize` / `InstCombine` occasionally lowers
+                    // fast-math `@logf` / `@expf` / `@sinf` to `@llvm.{log,exp,sin}.v*f32`
+                    // instead of `@Sleef_*`, which x86 legalizes into scalar libcalls.
+                    // Replace surviving vector math intrinsics with our branchless FMA kernels.
+                    let op = if name.starts_with("llvm.log.v") {
+                        Some(SleefFastOp::Log)
+                    } else if name.starts_with("llvm.exp.v") {
+                        Some(SleefFastOp::Exp)
+                    } else if name.starts_with("llvm.exp2.v") {
+                        Some(SleefFastOp::Exp2)
+                    } else if name.starts_with("llvm.sin.v") {
+                        Some(SleefFastOp::Sin)
+                    } else if name.starts_with("llvm.cos.v") {
+                        Some(SleefFastOp::Cos)
+                    } else {
+                        None
+                    };
+                    if let Some(op) = op {
+                        fast_math_decls.push((function, op, ret_ty));
+                    }
+                }
+            }
+        } else if LLVMIsDeclaration(function) == 0 {
+            if let Some(op) = classify_sleef_f32_helper(&name, fast_math) {
+                let sig = LLVMGlobalGetValueType(function);
+                let ret_ty = LLVMGetReturnType(sig);
+                if LLVMCountParamTypes(sig) == 1
+                    && LLVMGetTypeKind(ret_ty) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind
+                    && LLVMGetElementType(ret_ty) == f32_ty
+                {
+                    match op {
+                        SleefFastOp::Sin => {
+                            sin_helpers.insert(function);
+                        }
+                        SleefFastOp::Cos | SleefFastOp::Tan => {
+                            cos_tan_helpers.insert(function);
+                        }
+                        _ => {}
+                    }
+                    vec_helpers.push((function, op));
+                }
             }
         }
         function = LLVMGetNextFunction(function);
     }
-    if targets.is_empty() && vec_tanh_helpers.is_empty() {
+    if scalar_tanh_decl.is_none() && fast_math_decls.is_empty() && vec_helpers.is_empty() {
         return Ok(());
     }
 
     let mut replaced = false;
-    // Upgrade linked hardware-FMA `@Sleef_tanhf*` helper bodies in-place to the
-    // verified 2.5-ULP single-path branchless `expm1` FMA kernel (strictly more
-    // accurate than u35, bit-exact on +/-0/+/-Inf/NaN, and 3x fewer instructions),
-    // keeping all `@Sleef_tanhf*` calls intact.
-    for helper in vec_tanh_helpers {
+    let mut replaced_fast_scalar = false;
+    if fast_math && fuse_vector_sleef_sincos_pairs(context, module, &sin_helpers, &cos_tan_helpers)?
+    {
+        replaced = true;
+    }
+
+    // Upgrade linked hardware-FMA `@Sleef_*f*` helper bodies in-place to our
+    // branchless FMA vector kernels. Keep `@Sleef_tanhf*` calls intact in
+    // default mode (for policy verification), and mark upgraded helpers
+    // `alwaysinline` under `--fast-math` to eliminate call overhead in vector loops.
+    let noinline_kind = LLVMGetEnumAttributeKindForName(c"noinline".as_ptr(), 8);
+    let alwaysinline_kind = LLVMGetEnumAttributeKindForName(c"alwaysinline".as_ptr(), 12);
+    let alwaysinline_attr = LLVMCreateEnumAttribute(context, alwaysinline_kind, 0);
+    for (helper, op) in vec_helpers {
         let mut bbs = Vec::new();
         let mut bb = LLVMGetFirstBasicBlock(helper);
         while !bb.is_null() {
@@ -1444,21 +1615,151 @@ pub(super) unsafe fn inline_surviving_scalar_math(
         let entry = LLVMAppendBasicBlockInContext(context, helper, c"entry".as_ptr());
         let b = LLVMCreateBuilderInContext(context);
         LLVMPositionBuilderAtEnd(b, entry);
-        let res = build_tanh_core(context, module, b, LLVMGetParam(helper, 0))?;
+        let arg = LLVMGetParam(helper, 0);
+        let res = build_sleef_fast_op(context, module, b, op, arg)?;
         LLVMBuildRet(b, res);
         LLVMDisposeBuilder(b);
+        if fast_math {
+            LLVMRemoveEnumAttributeAtIndex(
+                helper,
+                llvm_sys::LLVMAttributeFunctionIndex,
+                noinline_kind,
+            );
+            LLVMAddAttributeAtIndex(
+                helper,
+                llvm_sys::LLVMAttributeFunctionIndex,
+                alwaysinline_attr,
+            );
+        }
         replaced = true;
     }
 
-    for decl in targets {
+    // Replace surviving scalar `@tanhf` calls with `__onda_exact_tanh_f32`
+    // (branchless packed `<2 x double>` [P, Q] Padé). Each scalar call saturates
+    // one 128-bit SIMD register without branch mispredictions or XMM/GPR hops,
+    // and independent stereo calls run in parallel across both FMA ports.
+    if let Some(decl) = scalar_tanh_decl {
         let mut calls = Vec::new();
         let mut usage = LLVMGetFirstUse(decl);
         while !usage.is_null() {
-            let user = LLVMGetUser(usage);
-            let call = LLVMIsACallInst(user);
+            let call = LLVMIsACallInst(LLVMGetUser(usage));
             if !call.is_null() && LLVMGetCalledValue(call) == decl {
-                let parent_fn = LLVMGetBasicBlockParent(LLVMGetInstructionParent(call));
+                let bb = LLVMGetInstructionParent(call);
+                let parent_fn = LLVMGetBasicBlockParent(bb);
                 if !fn_name(parent_fn).starts_with("__onda_exact_") {
+                    calls.push(call);
+                }
+            }
+            usage = LLVMGetNextUse(usage);
+        }
+        if !calls.is_empty() {
+            let (helper, helper_ty) = build_checked_scalar_tanh(context, module)?;
+            let builder = LLVMCreateBuilderInContext(context);
+            for call in calls {
+                LLVMPositionBuilderBefore(builder, call);
+                let dbg = LLVMInstructionGetDebugLoc(call);
+                LLVMSetCurrentDebugLocation2(builder, dbg);
+                let mut args = [LLVMGetOperand(call, 0)];
+                let replacement = LLVMBuildCall2(
+                    builder,
+                    helper_ty,
+                    helper,
+                    args.as_mut_ptr(),
+                    1,
+                    c"im".as_ptr(),
+                );
+                LLVMReplaceAllUsesWith(call, replacement);
+                LLVMInstructionEraseFromParent(call);
+                replaced = true;
+            }
+            LLVMDisposeBuilder(builder);
+        }
+    }
+
+    // Under `--fast-math`, inline surviving vector LLVM math intrinsics
+    // (`@llvm.{log,exp,exp2,sin,cos}.v*f32`, which x86 legalizes into scalar
+    // libcalls) and non-loop (block-rate/preheader) scalar math calls.
+    // Avoid inlining scalar `expf`/`cosf`/`sinf`/`logf`/`tanf` polynomials
+    // inside loops: inside hot or branchy scalar loops (e.g. modulated pitch
+    // shifters, cold coefficient-update branches in compressors/reverbs),
+    // expanding 10+ FMA scalar polynomials + constants inflates register
+    // pressure (causing 2x–3x stack spills) and loses to libm's table-based
+    // scalar routines.
+    unsafe fn block_is_in_any_loop(start: LLVMBasicBlockRef) -> bool {
+        let mut seen: HashSet<LLVMBasicBlockRef> = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        let term = LLVMGetBasicBlockTerminator(start);
+        if term.is_null() {
+            return false;
+        }
+        let n_succ = LLVMGetNumSuccessors(term);
+        for si in 0..n_succ {
+            let succ = LLVMGetSuccessor(term, si);
+            if succ == start {
+                return true;
+            }
+            if seen.insert(succ) {
+                queue.push_back(succ);
+            }
+        }
+        while let Some(bb) = queue.pop_front() {
+            let t = LLVMGetBasicBlockTerminator(bb);
+            if t.is_null() {
+                continue;
+            }
+            let ns = LLVMGetNumSuccessors(t);
+            for si in 0..ns {
+                let succ = LLVMGetSuccessor(t, si);
+                if succ == start {
+                    return true;
+                }
+                if seen.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        false
+    }
+    let mut in_loop_cache: HashMap<LLVMBasicBlockRef, bool> = HashMap::new();
+    let mut cos_tan_bb_args: HashSet<(LLVMBasicBlockRef, LLVMValueRef)> = HashSet::new();
+    for &(decl, op, ty) in &fast_math_decls {
+        if !matches!(op, SleefFastOp::Cos | SleefFastOp::Tan) {
+            continue;
+        }
+        let is_vec = LLVMGetTypeKind(ty) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind;
+        let mut usage = LLVMGetFirstUse(decl);
+        while !usage.is_null() {
+            let call = LLVMIsACallInst(LLVMGetUser(usage));
+            if !call.is_null() && LLVMGetCalledValue(call) == decl {
+                let bb = LLVMGetInstructionParent(call);
+                if is_vec
+                    || !*in_loop_cache
+                        .entry(bb)
+                        .or_insert_with(|| block_is_in_any_loop(bb))
+                {
+                    cos_tan_bb_args.insert((bb, LLVMGetOperand(call, 0)));
+                }
+            }
+            usage = LLVMGetNextUse(usage);
+        }
+    }
+    for (decl, op, ty) in fast_math_decls {
+        let is_vec = LLVMGetTypeKind(ty) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind;
+        let mut calls = Vec::new();
+        let mut usage = LLVMGetFirstUse(decl);
+        while !usage.is_null() {
+            let call = LLVMIsACallInst(LLVMGetUser(usage));
+            if !call.is_null() && LLVMGetCalledValue(call) == decl {
+                let bb = LLVMGetInstructionParent(call);
+                let parent_fn = LLVMGetBasicBlockParent(bb);
+                let pname = fn_name(parent_fn);
+                if !pname.starts_with("__onda_fast_")
+                    && !pname.starts_with("__onda_exact_")
+                    && (is_vec
+                        || !*in_loop_cache
+                            .entry(bb)
+                            .or_insert_with(|| block_is_in_any_loop(bb)))
+                {
                     calls.push(call);
                 }
             }
@@ -1467,13 +1768,58 @@ pub(super) unsafe fn inline_surviving_scalar_math(
         if calls.is_empty() {
             continue;
         }
-        let (helper, helper_ty) = build_checked_scalar_tanh(context, module)?;
+        let op_tag = match op {
+            SleefFastOp::Sin => "sin",
+            SleefFastOp::Cos => "cos",
+            SleefFastOp::Tan => "tan",
+            SleefFastOp::Exp => "exp",
+            SleefFastOp::Exp2 => "exp2",
+            SleefFastOp::Log => "log",
+            SleefFastOp::Tanh => {
+                unreachable!("tanh is dispatched via vec_helpers / scalar_tanh_decl")
+            }
+        };
+        let ty_suffix = if is_vec {
+            format!("v{}f32", LLVMGetVectorSize(ty))
+        } else {
+            "f32".to_owned()
+        };
+        let mut default_helper: Option<(LLVMValueRef, LLVMTypeRef)> = None;
+        let mut sin_pi2_helper: Option<(LLVMValueRef, LLVMTypeRef)> = None;
         let builder = LLVMCreateBuilderInContext(context);
         for call in calls {
+            let arg = LLVMGetOperand(call, 0);
+            let use_sin_pi2 = op == SleefFastOp::Sin
+                && cos_tan_bb_args.contains(&(LLVMGetInstructionParent(call), arg));
+            let (helper, helper_ty) = if use_sin_pi2 {
+                if let Some(pair) = sin_pi2_helper {
+                    pair
+                } else {
+                    let hname = format!("__onda_fast_sin_pi2_{ty_suffix}");
+                    let pair = get_or_build_unary_helper(
+                        context,
+                        module,
+                        &hname,
+                        ty,
+                        |ctx, m, b, _, x| build_sin_pi2_core(ctx, m, b, x),
+                    )?;
+                    sin_pi2_helper = Some(pair);
+                    pair
+                }
+            } else if let Some(pair) = default_helper {
+                pair
+            } else {
+                let hname = format!("__onda_fast_{op_tag}_{ty_suffix}");
+                let pair =
+                    get_or_build_unary_helper(context, module, &hname, ty, |ctx, m, b, _, x| {
+                        build_sleef_fast_op(ctx, m, b, op, x)
+                    })?;
+                default_helper = Some(pair);
+                pair
+            };
             LLVMPositionBuilderBefore(builder, call);
             let dbg = LLVMInstructionGetDebugLoc(call);
             LLVMSetCurrentDebugLocation2(builder, dbg);
-            let arg = LLVMGetOperand(call, 0);
             let mut args = [arg];
             let replacement = LLVMBuildCall2(
                 builder,
@@ -1481,23 +1827,34 @@ pub(super) unsafe fn inline_surviving_scalar_math(
                 helper,
                 args.as_mut_ptr(),
                 1,
-                c"im".as_ptr(),
+                c"ifm".as_ptr(),
             );
+            let fmf = LLVMGetFastMathFlags(call);
+            if fmf != 0 {
+                LLVMSetFastMathFlags(replacement, fmf);
+            }
             LLVMReplaceAllUsesWith(call, replacement);
             LLVMInstructionEraseFromParent(call);
             replaced = true;
+            if !is_vec {
+                replaced_fast_scalar = true;
+            }
         }
         LLVMDisposeBuilder(builder);
     }
 
     if replaced {
         let options = LLVMCreatePassBuilderOptions();
-        let error = LLVMRunPasses(
-            module,
-            c"always-inline,function(instcombine,gvn,loop-mssa(licm),dce),globaldce".as_ptr(),
-            target_machine,
-            options,
-        );
+        super::pipeline::apply_licm_tuning(options, tuning, None);
+        // Only run `slp-vectorizer` when `--fast-math` inlined straight-line
+        // scalar `tanf`/`exp2f` calls; running it unconditionally after
+        // `cascade_wavefront` would re-SLP-vectorize un-SLP'd serial cascades.
+        let passes = if replaced_fast_scalar {
+            c"always-inline,function(instcombine<no-verify-fixpoint>,gvn,slp-vectorizer,loop-mssa(licm),dce),globaldce"
+        } else {
+            c"always-inline,function(instcombine<no-verify-fixpoint>,gvn,loop-mssa(licm),dce),globaldce"
+        };
+        let error = LLVMRunPasses(module, passes.as_ptr(), target_machine, options);
         LLVMDisposePassBuilderOptions(options);
         if !error.is_null() {
             return Err(codegen_diagnostic(
@@ -1512,17 +1869,11 @@ pub(super) unsafe fn inline_surviving_scalar_math(
 }
 
 /// Rewrite paired fast-math `sin(x)` + `cos(x)`/`tan(x)` calls sharing the same
-/// operand `x` (either the exact same SSA value or loads from the same local
-/// `alloca` in the same basic block with no intervening write) so `sin(x)` uses
-/// the identical pi/2 Cody-Waite reduction and `(sin_r, cos_r)` polynomial pair
-/// as `cos(x)`/`tan(x)`. After `always-inline` and `GVN`, both trig calls share
-/// a single range reduction and polynomial evaluation while standalone `sin(x)`
-/// keeps the compact pi-reduced kernel — without running extra pre-O3 passes
-/// that would perturb LLVM's inliner or `SimplifyCFG` order.
+/// operand `x` (used on targets without hardware FMA / vector math where
+/// `__onda_fast_*_f32` helpers are emitted upfront).
 pub(super) unsafe fn fuse_fast_sincos_pairs(
     module: LLVMModuleRef,
     opt_level: LLVMCodeGenOptLevel,
-    has_hw_fma: bool,
 ) -> Result<(), MirCodegenError> {
     if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone {
         return Ok(());
@@ -1548,6 +1899,7 @@ pub(super) unsafe fn fuse_fast_sincos_pairs(
     }
 
     let context = LLVMGetModuleContext(module);
+    let f32_ty = LLVMFloatTypeInContext(context);
     let mut sin_pi2: Option<(LLVMValueRef, LLVMTypeRef)> = None;
     let builder = LLVMCreateBuilderInContext(context);
 
@@ -1616,15 +1968,15 @@ pub(super) unsafe fn fuse_fast_sincos_pairs(
                     let (helper, helper_ty) = match sin_pi2 {
                         Some(pair) => pair,
                         None => {
-                            let (f, ty) = get_or_build_unary_helper(
+                            let pair = get_or_build_unary_helper(
                                 context,
                                 module,
                                 "__onda_fast_sin_pi2_f32",
-                                has_hw_fma,
+                                f32_ty,
                                 |ctx, m, b, _, x| build_sin_pi2_core(ctx, m, b, x),
                             )?;
-                            sin_pi2 = Some((f, ty));
-                            (f, ty)
+                            sin_pi2 = Some(pair);
+                            pair
                         }
                     };
                     LLVMPositionBuilderBefore(builder, call);

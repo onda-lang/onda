@@ -2067,6 +2067,7 @@ impl Validator<'_> {
                     condition,
                     then_block,
                     else_block,
+                    ..
                 } => {
                     self.validate_value(function_id, function, *condition, statement.source);
                     if !self.value_matches_scalar(function, *condition, crate::ScalarType::Bool) {

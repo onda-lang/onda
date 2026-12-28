@@ -112,6 +112,7 @@ pub(super) fn clamp_parameter_arrays(program: &mut Program) {
                                 statements: vec![statement(StatementKind::Break)],
                             },
                             else_block: Block::default(),
+                            settled_fallback: false,
                         }),
                         assign(value, Rvalue::Load(indexed(source))),
                         statement(StatementKind::Assign {
@@ -174,6 +175,7 @@ pub(super) fn clamp_parameter_arrays(program: &mut Program) {
                         condition: Value::Local(begin),
                         then_block: prefix,
                         else_block: Block::default(),
+                        settled_fallback: false,
                     }),
                 ],
             };

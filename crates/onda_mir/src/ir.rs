@@ -787,6 +787,12 @@ pub enum StatementKind {
         condition: Value,
         then_block: Block,
         else_block: Block,
+        /// Marks a compiler-emitted settled-state versioning diamond whose
+        /// `then_block` is the likely settled fast path and whose `else_block`
+        /// is the unsettled fallback loop. Pure optimization hint; carries no
+        /// safety proof obligation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        settled_fallback: bool,
     },
     Loop {
         body: Block,

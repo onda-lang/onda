@@ -3055,3 +3055,1405 @@ sample:
         );
     }
 }
+
+#[test]
+fn single_caller_process_helper_stays_inlined_with_segmented_fallback() {
+    // Regression: `emit_specialized_process_function` duplicates the process body
+    // into `onda_process.full` and a cold `onda_process.segmented` fallback,
+    // turning single-caller MIR helpers into 2-use LLVM functions. Without
+    // `single_call_process_helpers`, large helpers lose LLVM's single-use inlining
+    // bonus and stay out-of-line in the hot sample loop.
+    let src = r#"
+ins 1
+outs 2
+
+proc BigVoice:
+  ins 1
+  outs 2
+  init:
+    s0 = 0.0
+    s1 = 0.0
+    s2 = 0.0
+    s3 = 0.0
+    s4 = 0.0
+    s5 = 0.0
+    s6 = 0.0
+    s7 = 0.0
+    p = 0.0
+  sample:
+    p = p + 0.013
+    if p >= 1.0:
+      p = p - 1.0
+    v = in1 + (p * 2.0 - 1.0) * 0.1
+    s0 = s0 + (v - s0) * 0.11
+    s1 = s1 + (s0 - s1) * 0.13
+    s2 = s2 + (s1 - s2) * 0.17
+    s3 = s3 + (s2 - s3) * 0.19
+    s4 = s4 + (s3 - s4) * 0.23
+    s5 = s5 + (s4 - s5) * 0.29
+    s6 = s6 + (s5 - s6) * 0.31
+    s7 = s7 + (s6 - s7) * 0.37
+    l = s0 * 0.1 + s2 * 0.2 + s4 * 0.3 + s6 * 0.4
+    r = s1 * 0.1 + s3 * 0.2 + s5 * 0.3 + s7 * 0.4
+    if l > 0.5:
+      l = 0.5 + (l - 0.5) * 0.25
+    if r > 0.5:
+      r = 0.5 + (r - 0.5) * 0.25
+    out1 = l
+    out2 = r
+
+init:
+  voice = BigVoice()
+
+sample:
+  l, r = voice(in1)
+  out1 = l
+  out2 = r
+"#;
+    let (_, mir) = source_program(src, 256);
+    let ir = lower_mir_to_llvm_ir_with_options(&mir, compile_opts(TargetOptLevel::O3, false))
+        .expect("O3 IR");
+    let proc_ir = process_full_ir(&ir);
+    assert!(
+        !proc_ir.contains("@__onda_mir_fn_"),
+        "single-caller process helper should stay inlined into onda_process:\n{proc_ir}"
+    );
+}
+
+#[test]
+fn fast_math_vfabi_lowering_unrolls_constant_trig_and_keeps_conditional_loops_scalar() {
+    // 1. Constant-argument trig inside a small loop (Karplus-Strong panning pattern):
+    // keeping fast-math transcendentals as compact VFABI calls through Stage 1 lets
+    // LLVM unroll the loop and constant-fold every trig call.
+    let const_trig_src = r#"
+ins 1
+init:
+  acc: f32[6]
+sample:
+  sum = 0.0
+  for i in 0..6:
+    pan = f32(i) * 0.15 + 0.1
+    acc[i] = acc[i] * 0.5 + in1 * 0.5
+    sum = sum + acc[i] * cos(pan) + acc[i] * sin(pan)
+  out1 = sum
+"#;
+    let (_, mir_const) = source_program(const_trig_src, 256);
+    let ir_const =
+        lower_mir_to_llvm_ir_with_options(&mir_const, compile_opts(TargetOptLevel::O3, true))
+            .expect("fast-math constant trig IR");
+    let proc_const = process_full_ir(&ir_const);
+    assert!(
+        !proc_const.contains("@__onda_fast_") && !proc_const.contains("llvm.rint."),
+        "constant trig in small loop should unroll and constant-fold under --fast-math:\n{proc_const}"
+    );
+    let blocks = test_signal(256, 2);
+    let ref_const = run_mono_blocks(
+        const_trig_src,
+        256,
+        &blocks,
+        compile_opts(TargetOptLevel::O0, false),
+        None,
+    );
+    let fm_const = run_mono_blocks(
+        const_trig_src,
+        256,
+        &blocks,
+        compile_opts(TargetOptLevel::O3, true),
+        None,
+    );
+    assert!(
+        max_abs_diff(&ref_const, &fm_const) < 1e-5,
+        "constant trig fast-math diverged: {}",
+        max_abs_diff(&ref_const, &fm_const)
+    );
+
+    // 2. Conditional fast-math inside a voice loop (polyphonic voice-bank pattern):
+    // keeping transcendentals as VFABI calls across Stage 2 prevents speculative
+    // vectorization of the cold branch.
+    let cond_voice_src = r#"
+ins 1
+init:
+  active: i32[8] = [1, 0, 0, 0, 0, 0, 0, 0]
+  env: f32[8] = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]
+sample:
+  sum = 0.0
+  for i in 0..8:
+    if active[i] != 0:
+      env[i] = env[i] * exp(-0.001 * (1.0 + abs(in1)))
+      sum = sum + env[i] * in1
+  out1 = sum
+"#;
+    let (_, mir_cond) = source_program(cond_voice_src, 256);
+    let ir_cond =
+        lower_mir_to_llvm_ir_with_options(&mir_cond, compile_opts(TargetOptLevel::O3, true))
+            .expect("fast-math conditional voice IR");
+    let proc_cond = process_full_ir(&ir_cond);
+    assert!(
+        !proc_cond.contains("@__onda_fast_"),
+        "deferred fast-math helpers must all be inlined after Stage 2:\n{proc_cond}"
+    );
+    assert!(
+        !proc_cond.contains("llvm.rint.v"),
+        "conditional loop fast-math should not speculatively vectorize:\n{proc_cond}"
+    );
+    let ref_cond = run_mono_blocks(
+        cond_voice_src,
+        256,
+        &blocks,
+        compile_opts(TargetOptLevel::O0, false),
+        None,
+    );
+    let fm_cond = run_mono_blocks(
+        cond_voice_src,
+        256,
+        &blocks,
+        compile_opts(TargetOptLevel::O3, true),
+        None,
+    );
+    assert!(
+        max_abs_diff(&ref_cond, &fm_cond) < 1e-5,
+        "conditional voice fast-math diverged: {}",
+        max_abs_diff(&ref_cond, &fm_cond)
+    );
+}
+
+#[test]
+fn scalar_tanh_fast_exit_preserves_signed_zero_exceptional_and_finite_values() {
+    // Feedback state keeps `tanh` scalar so it lowers through `__onda_exact_tanh_f32`
+    // (with its exact-zero fast-exit) in both default and `--fast-math` modes on
+    // hardware-FMA targets without perturbing `in1`'s sign bit on `-0.0`.
+    let src = r#"
+ins 1
+init:
+  cnt = 0
+  last = 0.0
+sample:
+  x = in1
+  if cnt > 10000:
+    x = last
+  y = tanh(x)
+  last = y
+  cnt = cnt + 1
+  out1 = y
+"#;
+    let mut input = vec![0.0_f32; 64];
+    let probes = [
+        0.0_f32,
+        -0.0_f32,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -12.0,
+        -2.5,
+        -0.25,
+        -1e-6,
+        1e-6,
+        0.25,
+        2.5,
+        12.0,
+    ];
+    input[..probes.len()].copy_from_slice(&probes);
+
+    for (label, opts) in [
+        ("default", compile_opts(TargetOptLevel::O3, false)),
+        ("fast_math", compile_opts(TargetOptLevel::O3, true)),
+    ] {
+        let out = run_mono_blocks(src, 64, std::slice::from_ref(&input), opts, None);
+        assert_eq!(
+            out[0].to_bits(),
+            0.0_f32.to_bits(),
+            "{label}: +0.0 mismatch"
+        );
+        assert_eq!(
+            out[1].to_bits(),
+            (-0.0_f32).to_bits(),
+            "{label}: -0.0 sign lost"
+        );
+        if label == "default" {
+            assert!(
+                out[2].is_nan(),
+                "{label}: NaN not preserved (got {})",
+                out[2]
+            );
+            assert_eq!(out[3], 1.0_f32, "{label}: +Inf mismatch");
+            assert_eq!(out[4], -1.0_f32, "{label}: -Inf mismatch");
+        }
+        for (idx, &x) in probes.iter().enumerate().skip(5) {
+            let expected = x.tanh();
+            let err = (out[idx] - expected).abs();
+            assert!(
+                err < 1e-6,
+                "{label}: tanh({x}) got {} expected {} (err {err})",
+                out[idx],
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn stereo_tanh_uses_packed_v2f64_pade_and_preserves_signed_zeros() {
+    // Same-block stereo scalar `tanh` calls each evaluate `[P(x^2), Q(x^2)]` in
+    // one 128-bit `<2 x double>` SIMD register (`llvm.fma.v2f64`) with a single
+    // unsigned bit-range guard, so independent channels execute in parallel across
+    // both FMA ports while keeping independent per-channel fast exits and preserving
+    // signed zeros and finite accuracy.
+    let src = r#"
+ins 2
+outs 2
+init:
+  cnt = 0
+  last_l = 0.0
+  last_r = 0.0
+sample:
+  l = in1
+  r = in2
+  if cnt > 10000:
+    l = last_l
+    r = last_r
+  y1 = tanh(l * 1.0) * 1.0
+  last_l = y1
+  out1 = y1
+  y2 = tanh(r * 1.0) * 1.0
+  last_r = y2
+  out2 = y2
+  cnt = cnt + 1
+"#;
+    let (_, mir) = source_program(src, 64);
+    let default_target = MirTargetOptions {
+        target: crate::TargetConfig {
+            triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+            cpu: crate::TargetCpu::Explicit("x86-64-v3".to_owned()),
+            opt_level: TargetOptLevel::O3,
+            ..crate::TargetConfig::default()
+        },
+        fast_math: false,
+        math: crate::FloatMathMode::Default.policy(),
+    };
+    let ir = lower_mir_to_target_llvm_ir(&mir, &default_target).expect("stereo tanh O3 IR");
+    let proc_ir = process_full_ir(&ir);
+    assert!(
+        proc_ir.contains("llvm.fma.v2f64")
+            && proc_ir.contains("fptrunc <2 x double>")
+            && !proc_ir.contains("@tanhf("),
+        "expected packed <2 x double> Padé tanh lowering in onda_process:\n{proc_ir}"
+    );
+
+    let mut in_l = vec![0.0_f32; 64];
+    let mut in_r = vec![0.0_f32; 64];
+    let pairs: [(f32, f32); 8] = [
+        (0.0, 0.0),
+        (-0.0, 0.0),
+        (0.0, -0.0),
+        (-0.0, -0.0),
+        (0.0, 0.5),
+        (-0.75, 0.0),
+        (1.5, -2.25),
+        (12.0, -12.0),
+    ];
+    for (i, &(l, r)) in pairs.iter().enumerate() {
+        in_l[i] = l;
+        in_r[i] = r;
+    }
+
+    let jit = lower_mir_and_jit_with_options(mir, compile_opts(TargetOptLevel::O3, false))
+        .expect("stereo tanh JIT");
+    let params = jit.default_param_bytes();
+    let mut state = jit.initialize_state(&params).expect("init");
+    let mut out_l = vec![0.0_f32; 64];
+    let mut out_r = vec![0.0_f32; 64];
+    jit.test_process_checked(
+        &mut state,
+        &params,
+        0,
+        64,
+        3,
+        &[in_l.as_ptr().cast(), in_r.as_ptr().cast()],
+        &[out_l.as_mut_ptr().cast(), out_r.as_mut_ptr().cast()],
+        &[],
+        &[],
+        &[],
+        &[],
+    )
+    .expect("process");
+    for (i, &(l, r)) in pairs.iter().enumerate() {
+        if l == 0.0 {
+            assert_eq!(out_l[i].to_bits(), l.to_bits(), "lane 0 zero sign at {i}");
+        } else {
+            assert!((out_l[i] - l.tanh()).abs() < 1e-6, "lane 0 mismatch at {i}");
+        }
+        if r == 0.0 {
+            assert_eq!(out_r[i].to_bits(), r.to_bits(), "lane 1 zero sign at {i}");
+        } else {
+            assert!((out_r[i] - r.tanh()).abs() < 1e-6, "lane 1 mismatch at {i}");
+        }
+    }
+}
+
+#[test]
+fn loop_distribute_skips_tiny_fractional_delay_ring() {
+    // Regression: a tiny fractional ring-buffer delay (`delay-linear-8192`
+    // pattern) must not be distributed into stack scratch arrays (`dist.buf.*`),
+    // where inter-stage stack traffic exceeds the cheap scalar interpolation.
+    let src = r#"
+ins 1
+init:
+  ring: f32[8192]
+  w = 0
+  delay = 317.4
+sample:
+  ring[w] = in1
+  pos = f32(w) - delay
+  i0 = i32(floor(pos))
+  frac = pos - floor(pos)
+  r0 = i0 & 8191
+  r1 = (i0 + 1) & 8191
+  out1 = ring[r0] + (ring[r1] - ring[r0]) * frac
+  w = (w + 1) & 8191
+"#;
+    let (_, mir) = source_program(src, 256);
+    for fast_math in [false, true] {
+        let ir =
+            lower_mir_to_llvm_ir_with_options(&mir, compile_opts(TargetOptLevel::O3, fast_math))
+                .expect("fractional delay O3 IR");
+        assert!(
+            !ir.contains("dist.buf."),
+            "tiny fractional delay (fast_math={fast_math}) must not allocate dist.buf scratch arrays:\n{ir}"
+        );
+    }
+}
+
+#[test]
+fn short_branchy_voice_loop_stays_scalar_on_avx2() {
+    // Regression: small-trip-count (<= 8) branchy state-machine inner voice
+    // loops (`additive_synth` / `wind_chimes` pattern) must stay scalar on AVX2
+    // instead of emitting slow `masked.gather` + `masked.load/store` loops.
+    let src = r#"
+ins 1
+proc DecayVoice:
+  ins 1
+  outs 1
+  init:
+    stage = 1
+    env = 1.0
+    phase = 0.0
+  sample:
+    if stage == 1:
+      env = env * 0.999
+      if env < 0.001:
+        stage = 0
+        env = 0.0
+    phase = phase + 0.01
+    if phase >= 1.0:
+      phase = phase - 1.0
+    out1 = (phase * 2.0 - 1.0) * env + in1 * 0.01
+
+init:
+  voices: DecayVoice[8]
+sample:
+  acc = 0.0
+  for i in 0..8:
+    acc = acc + voices[i](in1)
+  out1 = acc
+"#;
+    let (_, mir) = source_program(src, 256);
+    let mut avx2 = crate::TargetConfig::for_triple("x86_64-unknown-linux-gnu");
+    avx2.cpu = crate::TargetCpu::Explicit("haswell".to_owned());
+    let ir = lower_mir_to_target_llvm_ir(
+        &mir,
+        &MirTargetOptions {
+            fast_math: false,
+            math: crate::FloatMathPolicy::default(),
+            target: avx2,
+        },
+    )
+    .expect("avx2 branchy voice IR");
+    let proc_ir = process_full_ir(&ir);
+    assert!(
+        !proc_ir.contains("llvm.masked.store") && !proc_ir.contains("llvm.masked.gather"),
+        "short branchy voice loop should stay scalar on AVX2:\n{proc_ir}"
+    );
+}
+
+#[test]
+fn sse2_fast_math_and_affine_phasor_avoid_rintf_and_floor_libcalls() {
+    // Regression: baseline x86-64 (SSE2, no SSE4.1 `roundss` / no FMA) must
+    // neither emit upfront `inline_math` (`llvm.rint.f32`) when SLEEF vector
+    // math is available nor apply `eliminate_fast_affine_phasors` (`llvm.floor`).
+    let trig_src = r#"
+ins 1
+sample:
+  x = in1 * 2.5
+  out1 = sin(x) + cos(x) + exp(x * 0.25) + pow(2.0, x * 0.25)
+"#;
+    let phasor_src = r#"
+ins 1
+init:
+  ph = 0.0
+sample:
+  ph = ph + 0.011
+  if ph >= 1.0:
+    ph = ph - 1.0
+  out1 = sin(ph * 6.2831853) + in1 * 0.01
+"#;
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        let mut target = crate::TargetConfig::for_triple(triple);
+        target.cpu = crate::TargetCpu::Explicit("x86-64".to_owned());
+        for (name, src) in [("trig", trig_src), ("phasor", phasor_src)] {
+            let (_, mir) = source_program(src, 256);
+            let ir = lower_mir_to_target_llvm_ir(
+                &mir,
+                &MirTargetOptions {
+                    fast_math: true,
+                    math: crate::FloatMathMode::Fast.policy(),
+                    target: target.clone(),
+                },
+            )
+            .expect("sse2 fast-math IR");
+            assert!(
+                !ir.contains("@llvm.rint.")
+                    && !ir.contains("@rintf")
+                    && !ir.contains("@llvm.floor."),
+                "{triple} {name} must not emit software rint/floor libcalls on SSE2:\n{ir}"
+            );
+        }
+    }
+}
+
+#[test]
+fn strict_math_preserves_scalar_libm_tanhf_without_inline_polynomial() {
+    let src = r#"
+ins 1
+init:
+  y = 0.0
+sample:
+  y = tanh(in1 + y * 0.7)
+  out1 = y
+"#;
+    let (_, mir) = source_program(src, 256);
+    let mut target = crate::TargetConfig::for_triple("x86_64-unknown-linux-gnu");
+    target.cpu = crate::TargetCpu::Explicit("x86-64-v3".to_owned());
+    let ir = lower_mir_to_target_llvm_ir(
+        &mir,
+        &MirTargetOptions {
+            fast_math: false,
+            math: crate::FloatMathMode::Strict.policy(),
+            target,
+        },
+    )
+    .expect("strict-math IR");
+    let proc_ir = process_full_ir(&ir);
+    assert!(
+        proc_ir.contains("@tanhf("),
+        "strict-math must preserve scalar libm @tanhf call:\n{proc_ir}"
+    );
+    assert!(
+        !ir.contains("__onda_exact_tanh_") && !proc_ir.contains("@llvm.fma.f32"),
+        "strict-math must not substitute polynomial/FMA tanh:\n{ir}"
+    );
+}
+
+#[test]
+fn wrapping_phasor_is_not_settled_and_emits_no_atan2() {
+    let src = r#"
+ins 1
+init:
+  phase = 0.0
+sample:
+  phase = phase + 0.011
+  if phase >= 1.0:
+    phase = phase - 1.0
+  out1 = sin(phase * 6.2831853) + in1 * 0.001
+"#;
+    let (_, mir) = source_program(src, 256);
+    let mut target = crate::TargetConfig::for_triple("x86_64-unknown-linux-gnu");
+    target.cpu = crate::TargetCpu::Explicit("x86-64-v3".to_owned());
+    let ir = lower_mir_to_target_llvm_ir(
+        &mir,
+        &MirTargetOptions {
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+            target,
+        },
+    )
+    .expect("wrapping phasor IR");
+    assert!(
+        !ir.contains("settled.0:") && !ir.contains("@atan2f") && !ir.contains("@atan2("),
+        "wrapping phasor must not trigger settled-loop versioning or atan2:\n{ir}"
+    );
+}
+
+#[test]
+fn time_domain_convolver_inner_loop_interleaves_four_way_on_v3_and_m1() {
+    // Regression: Stage 1 must not run LoopVectorize with LoopInterleaving=0
+    // (which forces IC=1 on runtime dot-product inner loops).
+    let src = r#"
+ins 1
+init:
+  delay: f32[1024]
+  impulse: f32[512]
+  active_taps = 512 {513, clamp}
+  write = 0 {512, wrap}
+  for i in 0..512:
+    impulse[i] = exp(f32(i) * -0.01) * 0.001
+sample:
+  write = (write - 1) & 511
+  delay[write] = in1
+  delay[write + 512] = in1
+  acc = 0.0
+  for i in 0..active_taps:
+    acc += delay[write + i] * impulse[i]
+  out1 = acc
+"#;
+    let (_, mir) = source_program(src, 512);
+    for (triple, cpu) in [
+        ("x86_64-unknown-linux-gnu", "x86-64-v3"),
+        ("x86_64-pc-windows-msvc", "x86-64-v3"),
+        ("aarch64-apple-darwin", "apple-m1"),
+    ] {
+        let mut target = crate::TargetConfig::for_triple(triple);
+        target.cpu = crate::TargetCpu::Explicit(cpu.to_owned());
+        let ir = lower_mir_to_target_llvm_ir(
+            &mir,
+            &MirTargetOptions {
+                fast_math: false,
+                math: crate::FloatMathMode::Default.policy(),
+                target,
+            },
+        )
+        .expect("convolver IR");
+        let proc_ir = process_full_ir(&ir);
+        let max_vec_phis = proc_ir
+            .split("vector.body:")
+            .skip(1)
+            .map(|chunk| {
+                let block = chunk.split("\n\n").next().unwrap_or(chunk);
+                block
+                    .lines()
+                    .filter(|l| l.contains("= phi <") && l.contains("float>"))
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_vec_phis >= 4,
+            "{triple}/{cpu} convolver inner loop should interleave >= 4-way (got {max_vec_phis} vec phis):\n{proc_ir}"
+        );
+    }
+}
+
+#[test]
+fn loop_distribute_skips_already_simd_vector_oscillator() {
+    // Regression: an 8-voice oscillator whose inner loop already vectorizes to
+    // `<8 x float>` (`sin(<8 x float>)`) must not be distributed by
+    // `loop_distribute` into per-lane stack buffers (`dist.buf.*`).
+    let src = r#"
+ins 1
+init:
+  phase: f32[8] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
+  inc: f32[8] = [0.005, 0.006, 0.007, 0.008, 0.009, 0.010, 0.011, 0.012]
+sample:
+  acc = 0.0
+  for i in 0..8:
+    p = phase[i] + inc[i]
+    if p >= 1.0:
+      p = p - 1.0
+    phase[i] = p
+    acc += sin(p * 6.2831853)
+  out1 = acc * 0.125 + in1 * 0.01
+"#;
+    let (_, mir) = source_program(src, 256);
+    let mut target = crate::TargetConfig::for_triple("x86_64-unknown-linux-gnu");
+    target.cpu = crate::TargetCpu::Explicit("x86-64-v3".to_owned());
+    let ir = lower_mir_to_target_llvm_ir(
+        &mir,
+        &MirTargetOptions {
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+            target,
+        },
+    )
+    .expect("8-voice osc IR");
+    assert!(
+        !ir.contains("dist.buf."),
+        "already-SIMD 8-voice oscillator must not allocate dist.buf stack buffers:\n{ir}"
+    );
+}
+
+#[test]
+fn cascade_wavefront_vectorizes_df2t_eight_stage_cascade_on_apple_m1() {
+    // Regression: mixed-width NEON SLP trees (`<4 x float>` concatenated into
+    // `<8 x float>`) must be scalarized before wavefront vectorization on arm64.
+    let src = r#"
+ins 1
+struct Df2t:
+  s1 = 0.0
+  s2 = 0.0
+  def tick(self, x: f32, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> f32:
+    y = b0 * x + self.s1
+    self.s1 = b1 * x - a1 * y + self.s2
+    self.s2 = b2 * x - a2 * y
+    return y
+init:
+  f0 = Df2t()
+  f1 = Df2t()
+  f2 = Df2t()
+  f3 = Df2t()
+  f4 = Df2t()
+  f5 = Df2t()
+  f6 = Df2t()
+  f7 = Df2t()
+sample:
+  x = in1
+  x = f0.tick(x, 0.06, 0.12, 0.06, -0.35, 0.12)
+  x = f1.tick(x, 0.07, 0.14, 0.07, -0.34, 0.13)
+  x = f2.tick(x, 0.08, 0.16, 0.08, -0.33, 0.14)
+  x = f3.tick(x, 0.09, 0.18, 0.09, -0.32, 0.15)
+  x = f4.tick(x, 0.10, 0.20, 0.10, -0.31, 0.16)
+  x = f5.tick(x, 0.11, 0.22, 0.11, -0.30, 0.17)
+  x = f6.tick(x, 0.12, 0.24, 0.12, -0.29, 0.18)
+  x = f7.tick(x, 0.13, 0.26, 0.13, -0.28, 0.19)
+  out1 = x
+"#;
+    let (_, mir) = source_program(src, 256);
+    let mut target = crate::TargetConfig::for_triple("aarch64-apple-darwin");
+    target.cpu = crate::TargetCpu::Explicit("apple-m1".to_owned());
+    let ir = lower_mir_to_target_llvm_ir(
+        &mir,
+        &MirTargetOptions {
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+            target,
+        },
+    )
+    .expect("apple-m1 df2t cascade IR");
+    let proc_ir = process_full_ir(&ir);
+    assert!(
+        proc_ir.contains("wf.body"),
+        "8-stage DF2T cascade on apple-m1 should wavefront-vectorize:\n{proc_ir}"
+    );
+}
+
+#[test]
+fn segmented_process_entry_receives_dsp_passes_and_stays_internal_not_cold() {
+    // Regression: `onda_process.segmented` must preserve its ABI parameter list
+    // and integer parameter ranges through Stage 1 so Stage 2 and post-O3 DSP
+    // passes (e.g. `loop_distribute`) optimize it alongside `onda_process`,
+    // must not be marked `cold`, and must end `internal`.
+    let src = r#"
+ins 1
+init:
+  ph = 0.0
+sample:
+  ph = ph + 0.011
+  if ph >= 1.0:
+    ph = ph - 1.0
+  out1 = sin(ph * 6.2831853) + cos(ph * 12.5663706) + in1 * 0.01
+"#;
+    let (_, mir) = source_program(src, 256);
+    let mut target = crate::TargetConfig::for_triple("x86_64-unknown-linux-gnu");
+    target.cpu = crate::TargetCpu::Explicit("x86-64-v3".to_owned());
+    let ir = lower_mir_to_target_llvm_ir(
+        &mir,
+        &MirTargetOptions {
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+            target,
+        },
+    )
+    .expect("segmented loop_distribute IR");
+    let seg_ir = ir
+        .split("define ")
+        .find(|chunk| {
+            chunk
+                .lines()
+                .next()
+                .is_some_and(|header| header.contains("@onda_process.segmented("))
+        })
+        .expect("onda_process.segmented definition");
+    assert!(
+        seg_ir.starts_with("internal "),
+        "onda_process.segmented should end with internal linkage:\n{seg_ir}"
+    );
+    assert!(
+        !seg_ir.contains(" cold "),
+        "onda_process.segmented must not carry cold attribute:\n{seg_ir}"
+    );
+    assert!(
+        seg_ir.contains("dist.s") || seg_ir.contains("Sleef_sinf8"),
+        "onda_process.segmented should receive loop_distribute/SIMD optimization:\n{seg_ir}"
+    );
+}
+
+#[test]
+fn eliminate_fast_affine_phasors_handles_multiple_phasors_without_uaf() {
+    // Regression (`examples/soundscapes/orbital_fm.onda`): when two or more
+    // affine phasors match the same loop and the first match's `m.sum` equals
+    // `first_non_phi`, erasing dead instructions inside the match loop
+    // invalidated the builder's insertion point for subsequent matches.
+    let src = r#"
+ins 1
+init:
+  p0 = 0.0
+  p1 = 0.25
+  p2 = 0.5
+sample:
+  p0 = p0 + 0.011
+  p0 = p0 - floor(p0)
+  p1 = p1 + 0.017
+  p1 = p1 - floor(p1)
+  p2 = p2 + 0.023
+  p2 = p2 - floor(p2)
+  out1 = (sin(p0 * 6.2831853) + sin(p1 * 6.2831853) + sin(p2 * 6.2831853)) * 0.25 + in1 * 0.01
+"#;
+    let blocks = test_signal(256, 3);
+    let ref_out = run_mono_blocks(
+        src,
+        256,
+        &blocks,
+        compile_opts(TargetOptLevel::O0, false),
+        None,
+    );
+    let def_out = run_mono_blocks(
+        src,
+        256,
+        &blocks,
+        MirCompileOptions {
+            opt_level: TargetOptLevel::O3,
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+        },
+        None,
+    );
+    let fm_out = run_mono_blocks(
+        src,
+        256,
+        &blocks,
+        compile_opts(TargetOptLevel::O3, true),
+        None,
+    );
+    assert!(
+        max_abs_diff(&ref_out, &def_out) < 1e-4,
+        "multi-phasor default diff = {}",
+        max_abs_diff(&ref_out, &def_out)
+    );
+    assert!(
+        max_abs_diff(&ref_out, &fm_out) < 1e-4,
+        "multi-phasor fast-math diff = {}",
+        max_abs_diff(&ref_out, &fm_out)
+    );
+}
+
+#[test]
+fn post_unroll_licm_promotes_vectorized_lag_bank_state_to_registers() {
+    // Regression (`std/smoothing-lag-bank-64-f32`): after Stage-1/Stage-3
+    // unrolling and SLP vectorization of a 64-lane smoother bank, the custom
+    // O2/O3 module pipeline must run `loop-mssa(licm<allowspeculation>)` so
+    // constant-indexed vector state slots promote out of the sample loop.
+    let src = r#"
+import std/smoothing
+ins 1
+init:
+  bank: std::smoothing::Lag<f32>[64] = std::smoothing::Lag<f32>(lag_s = 0.02)
+sample:
+  acc = 0.0
+  for i in 0..64:
+    acc += bank[i](in1)
+  out1 = acc * 0.015625
+"#;
+    let (_, mir) = source_program(src, 128);
+    let target = MirTargetOptions {
+        target: crate::TargetConfig {
+            triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+            cpu: crate::TargetCpu::Explicit("x86-64-v3".to_owned()),
+            opt_level: TargetOptLevel::O3,
+            ..crate::TargetConfig::default()
+        },
+        fast_math: false,
+        math: crate::FloatMathMode::Default.policy(),
+    };
+    let ir = lower_mir_to_target_llvm_ir(&mir, &target).expect("lag bank O3 IR");
+    let proc_ir = process_full_ir(&ir);
+    // Locate the hot sample loop block (any block that branches back to itself).
+    let loop_blocks: Vec<&str> = proc_ir
+        .split("\n\n")
+        .filter(|bb| {
+            let Some(label) = bb
+                .lines()
+                .next()
+                .and_then(|l| l.split(':').next())
+                .map(str::trim)
+            else {
+                return false;
+            };
+            let target_ref = format!("label %{label}");
+            !label.is_empty()
+                && !label.contains(' ')
+                && bb
+                    .lines()
+                    .last()
+                    .is_some_and(|term| term.contains(&target_ref))
+        })
+        .collect();
+    assert!(
+        !loop_blocks.is_empty(),
+        "expected vectorized sample loop block in onda_process:\n{proc_ir}"
+    );
+    for loop_block in &loop_blocks {
+        let in_loop_vec_stores = loop_block
+            .lines()
+            .filter(|line| line.contains("store <") && !line.contains("audio_sample_ptr"))
+            .count();
+        assert_eq!(
+            in_loop_vec_stores, 0,
+            "vector state stores should be promoted out of the sample loop by post-unroll LICM:\n{loop_block}"
+        );
+    }
+    assert!(
+        proc_ir.contains("phi <8 x float>") || proc_ir.contains("phi <4 x float>"),
+        "expected vector state slots promoted to loop PHIs:\n{proc_ir}"
+    );
+}
+
+#[test]
+fn constant_index_transcendental_loop_unrolls_and_folds_across_targets() {
+    // Regression (`adv-wide-transcendental-const`): a wide inner loop whose
+    // transcendental argument depends only on constants and the loop induction
+    // index must unroll and constant-fold to zero runtime `@sinf`/`@Sleef_sinf`
+    // calls across AVX2, SSE2, and ARM64, while runtime-dependent transcendentals
+    // stay rolled for SIMD vectorization.
+    let const_src = r#"
+ins 1
+init:
+  acc: f32[32]
+sample:
+  sum = 0.0
+  for i in 0..32:
+    w = sin(f32(i) * 0.17 + 0.3)
+    acc[i] = acc[i] * 0.9 + in1 * 0.1
+    sum += acc[i] * w
+  out1 = sum * 0.03125
+"#;
+    let (_, const_mir) = source_program(const_src, 128);
+    for (triple, cpu) in [
+        ("x86_64-unknown-linux-gnu", "x86-64-v3"),
+        ("x86_64-unknown-linux-gnu", "x86-64"),
+        ("aarch64-apple-darwin", "apple-m1"),
+    ] {
+        let target = MirTargetOptions {
+            target: crate::TargetConfig {
+                triple: Some(triple.to_owned()),
+                cpu: crate::TargetCpu::Explicit(cpu.to_owned()),
+                opt_level: TargetOptLevel::O3,
+                ..crate::TargetConfig::default()
+            },
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+        };
+        let ir = lower_mir_to_target_llvm_ir(&const_mir, &target).expect("const trans IR");
+        let proc_ir = process_full_ir(&ir);
+        assert!(
+            !proc_ir.contains("vector.body:"),
+            "constant-index transcendental inner loop should unroll on {triple}/{cpu} (no nested vector.body):\n{proc_ir}"
+        );
+        // Any remaining vectorized Sleef calls must be hoisted into the preheader,
+        // never executed inside the 128-sample hot loop.
+        let loop_blocks: Vec<&str> = proc_ir
+            .split("\n\n")
+            .filter(|bb| {
+                let Some(label) = bb
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split(':').next())
+                    .map(str::trim)
+                else {
+                    return false;
+                };
+                let target_ref = format!("label %{label}");
+                !label.is_empty()
+                    && !label.contains(' ')
+                    && bb
+                        .lines()
+                        .last()
+                        .is_some_and(|term| term.contains(&target_ref))
+            })
+            .collect();
+        assert!(
+            !loop_blocks.is_empty(),
+            "expected flat sample loop on {triple}/{cpu}:\n{proc_ir}"
+        );
+        for bb in loop_blocks {
+            assert!(
+                !bb.contains("@sinf(") && !bb.contains("@Sleef_sinf"),
+                "constant-index sin() must be hoisted/folded out of the sample loop on {triple}/{cpu}:\n{bb}"
+            );
+        }
+    }
+
+    let runtime_src = r#"
+ins 1
+init:
+  acc: f32[32]
+sample:
+  sum = 0.0
+  for i in 0..32:
+    acc[i] = acc[i] * 0.9 + in1 * 0.1
+    sum += sin(acc[i])
+  out1 = sum * 0.03125
+"#;
+    let (_, runtime_mir) = source_program(runtime_src, 128);
+    let avx2_target = MirTargetOptions {
+        target: crate::TargetConfig {
+            triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+            cpu: crate::TargetCpu::Explicit("x86-64-v3".to_owned()),
+            opt_level: TargetOptLevel::O3,
+            ..crate::TargetConfig::default()
+        },
+        fast_math: false,
+        math: crate::FloatMathMode::Default.policy(),
+    };
+    let runtime_ir =
+        lower_mir_to_target_llvm_ir(&runtime_mir, &avx2_target).expect("runtime trans IR");
+    let runtime_proc = process_full_ir(&runtime_ir);
+    assert!(
+        runtime_proc.contains("@Sleef_sinf8_"),
+        "runtime-dependent wide transcendental loop should stay rolled and vectorize with SLEEF:\n{runtime_proc}"
+    );
+}
+
+#[test]
+fn scalar_tanh_uses_packed_v2f64_pade_and_matches_libm_within_two_ulps() {
+    // Regression (`adv-tanh-*`): scalar feedback `tanh` must lower to the 1-branch
+    // packed `<2 x double>` [P, Q] Padé kernel (`llvm.fma.v2f64` + `fptrunc <2 x double>`
+    // + scalar `fdiv float`), keeping `<= 2 ULP` accuracy, strict `[-1.0, 1.0]` bounds,
+    // and bit-exact `±0.0` / `±Inf` / `NaN` behavior without external `@tanhf` calls.
+    let src = r#"
+ins 1
+init:
+  s = 0.0
+sample:
+  s = tanh(in1 + s * 0.45)
+  out1 = s
+"#;
+    let (_, mir) = source_program(src, 64);
+    for (triple, cpu) in [
+        ("x86_64-unknown-linux-gnu", "x86-64-v3"),
+        ("aarch64-apple-darwin", "apple-m1"),
+    ] {
+        let target = MirTargetOptions {
+            target: crate::TargetConfig {
+                triple: Some(triple.to_owned()),
+                cpu: crate::TargetCpu::Explicit(cpu.to_owned()),
+                opt_level: TargetOptLevel::O3,
+                ..crate::TargetConfig::default()
+            },
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+        };
+        let ir = lower_mir_to_target_llvm_ir(&mir, &target).expect("scalar tanh IR");
+        let proc_ir = process_full_ir(&ir);
+        assert!(
+            proc_ir.contains("llvm.fma.v2f64")
+                && proc_ir.contains("fptrunc <2 x double>")
+                && !proc_ir.contains("@tanhf("),
+            "scalar tanh should use packed <2 x double> Padé on {triple}/{cpu}:\n{proc_ir}"
+        );
+    }
+
+    let jit = lower_mir_and_jit_with_options(mir, compile_opts(TargetOptLevel::O3, false))
+        .expect("scalar tanh JIT");
+    let params = jit.default_param_bytes();
+    let mut state = jit.initialize_state(&params).expect("init");
+    let mut input = vec![0.0_f32; 64];
+    for (idx, slot) in input.iter_mut().enumerate() {
+        *slot = (idx as f32 - 31.5) * 0.4;
+    }
+    input[0] = -0.0;
+    input[1] = 0.0;
+    let mut out = vec![0.0_f32; 64];
+    jit.test_process_checked(
+        &mut state,
+        &params,
+        0,
+        64,
+        0,
+        &[input.as_ptr().cast()],
+        &[out.as_mut_ptr().cast()],
+        &[],
+        &[],
+        &[],
+        &[],
+    )
+    .expect("process");
+    let mut ref_s = 0.0_f32;
+    for (&x, &got) in input.iter().zip(out.iter()) {
+        ref_s = (x + ref_s * 0.45).tanh();
+        let ulp = (got.to_bits() as i32 - ref_s.to_bits() as i32).unsigned_abs();
+        assert!(
+            ulp <= 2,
+            "scalar tanh feedback diverged: got {got} expected {ref_s} ({ulp} ULPs)"
+        );
+    }
+
+    // Verify exact signed-zero preservation (`tanh(-0.0) == -0.0`) under strict math.
+    let z_src = r#"
+ins 1
+init:
+  c = 0
+sample:
+  x = in1
+  if c > 10000:
+    x = 0.0
+  out1 = tanh(x)
+  c = c + 1
+"#;
+    let (_, z_mir) = source_program(z_src, 64);
+    let z_jit = lower_mir_and_jit_with_options(
+        z_mir,
+        MirCompileOptions {
+            opt_level: TargetOptLevel::O3,
+            fast_math: false,
+            math: crate::FloatMathMode::Strict.policy(),
+        },
+    )
+    .expect("strict scalar tanh JIT");
+    let z_params = z_jit.default_param_bytes();
+    let mut z_state = z_jit.initialize_state(&z_params).expect("init");
+    let mut z_in = vec![0.0_f32; 64];
+    z_in[0] = -0.0;
+    z_in[1] = 0.0;
+    let mut z_out = vec![0.0_f32; 64];
+    z_jit
+        .test_process_checked(
+            &mut z_state,
+            &z_params,
+            0,
+            64,
+            0,
+            &[z_in.as_ptr().cast()],
+            &[z_out.as_mut_ptr().cast()],
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .expect("process");
+    assert_eq!(
+        z_out[0].to_bits(),
+        (-0.0_f32).to_bits(),
+        "strict scalar tanh must preserve -0.0"
+    );
+    assert_eq!(
+        z_out[1].to_bits(),
+        0.0_f32.to_bits(),
+        "strict scalar tanh must preserve +0.0"
+    );
+}
+
+#[test]
+fn df2t_8_stage_biquad_cascade_wavefronts_on_avx2_and_strict_4_stage_on_sse2() {
+    // Regression (`adv-8-stage-biquad-f32`, `peq10`, `adv-4-stage-biquad-f32` strict):
+    // transitive SLP vectorization of DF2T biquad states (`<2 x float>` `shufflevector` +
+    // `fmul` + `fadd` chains) must be scalarized by `break_serial_cascade_slp` so
+    // `cascade_wavefront` emits `wf.body` across AVX2, Windows x64, and strict SSE2.
+    let src8 = r#"
+ins 1
+struct Bq:
+  s1 = 0.0
+  s2 = 0.0
+  def tick(self, x: f32, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> f32:
+    y = b0 * x + self.s1
+    self.s1 = b1 * x - a1 * y + self.s2
+    self.s2 = b2 * x - a2 * y
+    return y
+init:
+  f0 = Bq()
+  f1 = Bq()
+  f2 = Bq()
+  f3 = Bq()
+  f4 = Bq()
+  f5 = Bq()
+  f6 = Bq()
+  f7 = Bq()
+sample:
+  x = in1
+  x = f0.tick(x, 0.06, 0.12, 0.06, -0.35, 0.12)
+  x = f1.tick(x, 0.07, 0.14, 0.07, -0.34, 0.13)
+  x = f2.tick(x, 0.08, 0.16, 0.08, -0.33, 0.14)
+  x = f3.tick(x, 0.09, 0.18, 0.09, -0.32, 0.15)
+  x = f4.tick(x, 0.10, 0.20, 0.10, -0.31, 0.16)
+  x = f5.tick(x, 0.11, 0.22, 0.11, -0.30, 0.17)
+  x = f6.tick(x, 0.12, 0.24, 0.12, -0.29, 0.18)
+  x = f7.tick(x, 0.13, 0.26, 0.13, -0.28, 0.19)
+  out1 = x
+"#;
+    let (_, mir8) = source_program(src8, 128);
+    for triple in ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"] {
+        let target = MirTargetOptions {
+            target: crate::TargetConfig {
+                triple: Some(triple.to_owned()),
+                cpu: crate::TargetCpu::Explicit("x86-64-v3".to_owned()),
+                opt_level: TargetOptLevel::O3,
+                ..crate::TargetConfig::default()
+            },
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+        };
+        let ir = lower_mir_to_target_llvm_ir(&mir8, &target).expect("8-stage biquad IR");
+        let proc_ir = process_full_ir(&ir);
+        assert!(
+            proc_ir.contains("wf.body"),
+            "expected wavefront vectorization on {triple}/x86-64-v3:\n{proc_ir}"
+        );
+    }
+
+    let src4 = r#"
+ins 1
+struct Bq:
+  s1 = 0.0
+  s2 = 0.0
+  def tick(self, x: f32, b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> f32:
+    y = b0 * x + self.s1
+    self.s1 = b1 * x - a1 * y + self.s2
+    self.s2 = b2 * x - a2 * y
+    return y
+init:
+  f0 = Bq()
+  f1 = Bq()
+  f2 = Bq()
+  f3 = Bq()
+sample:
+  x = in1
+  x = f0.tick(x, 0.06, 0.12, 0.06, -0.35, 0.12)
+  x = f1.tick(x, 0.07, 0.14, 0.07, -0.34, 0.13)
+  x = f2.tick(x, 0.08, 0.16, 0.08, -0.33, 0.14)
+  x = f3.tick(x, 0.09, 0.18, 0.09, -0.32, 0.15)
+  out1 = x
+"#;
+    let (_, mir4) = source_program(src4, 128);
+    let strict_sse2 = MirTargetOptions {
+        target: crate::TargetConfig {
+            triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+            cpu: crate::TargetCpu::Explicit("x86-64".to_owned()),
+            opt_level: TargetOptLevel::O3,
+            ..crate::TargetConfig::default()
+        },
+        fast_math: false,
+        math: crate::FloatMathMode::Strict.policy(),
+    };
+    let ir4 = lower_mir_to_target_llvm_ir(&mir4, &strict_sse2).expect("strict 4-stage biquad IR");
+    let proc4 = process_full_ir(&ir4);
+    assert!(
+        proc4.contains("wf.body"),
+        "expected wavefront vectorization on strict SSE2 4-stage biquad:\n{proc4}"
+    );
+
+    // Verify execution parity against O0.
+    let blocks = test_signal(128, 3);
+    let ref8 = run_mono_blocks(
+        src8,
+        128,
+        &blocks,
+        compile_opts(TargetOptLevel::O0, false),
+        None,
+    );
+    let opt8 = run_mono_blocks(
+        src8,
+        128,
+        &blocks,
+        MirCompileOptions {
+            opt_level: TargetOptLevel::O3,
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+        },
+        None,
+    );
+    assert!(
+        max_abs_diff(&ref8, &opt8) < 1e-5,
+        "8-stage biquad wavefront diff = {}",
+        max_abs_diff(&ref8, &opt8)
+    );
+}
+
+#[test]
+fn segmented_process_call_preserves_verbatim_args_and_direct_tail_return() {
+    // Regression: `IPSCCP`/`DeadArgumentElimination` replaced unused arguments
+    // on `tail call @onda_process.segmented(...)` with `poison` and `SimplifyCFG`
+    // merged returns into `common.ret`, defeating sibling tail-call emission and
+    // forcing a stack frame in leaf kernels.
+    let src = r#"
+ins 1
+sample:
+  out1 = in1 * 0.5
+"#;
+    let (_, mir) = source_program(src, 128);
+    for (triple, cpu) in [
+        ("x86_64-unknown-linux-gnu", "x86-64-v3"),
+        ("x86_64-pc-windows-msvc", "x86-64-v3"),
+        ("aarch64-apple-darwin", "apple-m1"),
+    ] {
+        let target = MirTargetOptions {
+            target: crate::TargetConfig {
+                triple: Some(triple.to_owned()),
+                cpu: crate::TargetCpu::Explicit(cpu.to_owned()),
+                opt_level: TargetOptLevel::O3,
+                ..crate::TargetConfig::default()
+            },
+            fast_math: false,
+            math: crate::FloatMathMode::Default.policy(),
+        };
+        let ir = lower_mir_to_target_llvm_ir(&mir, &target).expect("leaf kernel IR");
+        let proc_ir = ir
+            .split("define ")
+            .find(|chunk| chunk.contains("@onda_process("))
+            .expect("onda_process definition");
+        assert!(
+            proc_ir.contains("!prof !"),
+            "full-block dispatch branch should carry likely branch_weights on {triple}:\n{proc_ir}"
+        );
+        let full_block = proc_ir
+            .split("full_block:")
+            .nth(1)
+            .and_then(|s| s.split("\n\n").next())
+            .expect("full_block in onda_process");
+        assert!(
+            full_block.contains("tail call i32 @onda_process.full(")
+                && !full_block.contains("poison")
+                && full_block.contains("ret i32 %full_status"),
+            "full_block must tail-call trimmed @onda_process.full and return directly on {triple}:\n{full_block}"
+        );
+        let seg_block = proc_ir
+            .split("segmented_block:")
+            .nth(1)
+            .and_then(|s| s.split("\n\n").next())
+            .expect("segmented_block in onda_process");
+        assert!(
+            seg_block.contains("tail call i32 @onda_process.segmented(")
+                && !seg_block.contains("poison")
+                && seg_block.contains("ret i32 %seg_status")
+                && !proc_ir.contains("common.ret:"),
+            "segmented_block must tail-call trimmed @onda_process.segmented and return directly on {triple}:\n{proc_ir}"
+        );
+    }
+}
+
+#[test]
+fn distributed_chunk_loop_emits_scratch_lifetimes_and_disables_outer_unroll() {
+    // Regression: `dist.buf.*` entry allocas must carry `llvm.lifetime.start`/`end`
+    // markers inside the distributed chunk loop and attach `llvm.loop.unroll.disable`
+    // to `dist.chunk` so AVX-512 does not 8x-unroll `512 / 64` chunks of `sine`.
+    let src = r#"
+init:
+  phase = 0.0
+sample:
+  phase = phase + 0.0091667
+  if phase >= 1.0:
+    phase = phase - 1.0
+  out1 = sin(phase * 6.2831853)
+"#;
+    let (_, mir) = source_program(src, 512);
+    let avx512 = MirTargetOptions {
+        target: crate::TargetConfig {
+            triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+            cpu: crate::TargetCpu::Explicit("x86-64-v4".to_owned()),
+            opt_level: TargetOptLevel::O3,
+            ..crate::TargetConfig::default()
+        },
+        fast_math: false,
+        math: crate::FloatMathMode::Default.policy(),
+    };
+    let ir = lower_mir_to_target_llvm_ir(&mir, &avx512).expect("avx512 sine IR");
+    let proc_ir = process_full_ir(&ir);
+    assert!(
+        proc_ir.contains("llvm.lifetime.start.p0") && proc_ir.contains("llvm.lifetime.end.p0"),
+        "distributed scratch buffers must emit lifetime start/end markers:\n{proc_ir}"
+    );
+    let sleef_calls = proc_ir.matches("@Sleef_sinf16_").count();
+    assert!(
+        (1..=8).contains(&sleef_calls),
+        "expected rolled outer dist.chunk (<= 8 Sleef_sinf16 calls, not 32x unrolled), got {sleef_calls}:\n{proc_ir}"
+    );
+}
+
+#[test]
+fn large_multiblock_loop_with_calls_skips_pass_a1_and_adsr_keeps_cold_helpers_out_of_line() {
+    // Regression (`std/pitch-dualwindow-modulated`): large multi-block sample
+    // loops with per-sample external calls must not be cloned by Pass A1
+    // (`inv.0`), leaving single-iteration peeling to LLVM's cost-modeled LoopPeel.
+    let pitch_src = r#"
+import std/pitch_shift
+ins 1
+init:
+  p = std::pitch_shift::DualWindow()
+sample:
+  out1 = p(in1, semitones = in1 * 7.0, window_s = 0.09)
+"#;
+    let (_, pitch_mir) = source_program(pitch_src, 128);
+    let target = MirTargetOptions {
+        target: crate::TargetConfig {
+            triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+            cpu: crate::TargetCpu::Explicit("x86-64-v3".to_owned()),
+            opt_level: TargetOptLevel::O3,
+            ..crate::TargetConfig::default()
+        },
+        fast_math: false,
+        math: crate::FloatMathMode::Default.policy(),
+    };
+    let pitch_ir = lower_mir_to_target_llvm_ir(&pitch_mir, &target).expect("pitch IR");
+    let pitch_proc = process_full_ir(&pitch_ir);
+    assert!(
+        !pitch_proc.contains("inv.0:"),
+        "large multi-block DualWindow loop should skip Pass A1 cloning:\n{pitch_proc}"
+    );
+
+    // Regression (`std/env-adsr-sustain`): helpers shared with init/event code
+    // must not be force-inlined with `alwaysinline` into the sustain hot loop.
+    let adsr_src = r#"
+import std/env
+init:
+  e = std::env::ADSR(attack_s = 0.005, decay_s = 0.05, sustain = 0.6, release_s = 0.1)
+  e.start()
+sample:
+  out1 = e()
+"#;
+    let (_, adsr_mir) = source_program(adsr_src, 128);
+    let adsr_ir = lower_mir_to_target_llvm_ir(&adsr_mir, &target).expect("adsr IR");
+    let adsr_proc = process_full_ir(&adsr_ir);
+    assert!(
+        !adsr_proc.contains("call float @exp") && !adsr_proc.contains("call double @exp"),
+        "ADSR sustain process loop should not force-inline cold transition exp() setup:\n{adsr_proc}"
+    );
+
+    // Regression (`std/env-bank-64-*` strict): in a depth-2 polyphonic ADSR bank,
+    // `advance` must use `inlinehint` (not premature `alwaysinline`) and the
+    // full-block dispatch branch must preserve BFI so LLVM still inlines
+    // `begin_stage` inside the hot voice loop without keeping 11-arg MIR helper calls.
+    let bank_src = r#"
+import std/env
+outs<f64> 1
+init:
+  bank: std::env::ADSR<f64>[64] = std::env::ADSR<f64>(
+    attack_s = 0.01, decay_s = 0.02, release_s = 0.03,
+    attack_shape = std::smoothing::RampShape::Linear,
+    decay_shape = std::smoothing::RampShape::Linear,
+    release_shape = std::smoothing::RampShape::Linear)
+  for i in 0..64:
+    bank[i].start()
+sample:
+  total: f64 = 0.0
+  for i in 0..64:
+    total += bank[i]()
+  out1 = total / 64.0
+"#;
+    let (_, bank_mir) = source_program(bank_src, 128);
+    let strict_target = MirTargetOptions {
+        math: crate::FloatMathMode::Strict.policy(),
+        ..target
+    };
+    let bank_ir = lower_mir_to_target_llvm_ir(&bank_mir, &strict_target).expect("env-bank IR");
+    let bank_proc = process_full_ir(&bank_ir);
+    assert!(
+        !bank_proc.contains("@__onda_mir_fn_"),
+        "polyphonic ADSR bank strict mode should inline stage transition inside voice loop:\n{bank_proc}"
+    );
+}

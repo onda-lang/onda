@@ -1201,6 +1201,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: condition.value,
                 then_block,
                 else_block,
+                settled_fallback: false,
             },
             location,
         );
@@ -1441,6 +1442,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: left.value,
                 then_block,
                 else_block,
+                settled_fallback: false,
             },
             location,
         );

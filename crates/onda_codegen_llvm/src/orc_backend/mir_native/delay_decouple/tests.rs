@@ -232,10 +232,20 @@ fn delay_decouple_preserves_exit_phi_dominance_for_live_out_iv_back() {
             exit_only_from_exit_block: true,
         };
 
-        let tuning = TargetTuning::from_hardware(16, 16, 16, false);
+        let tuning = TargetTuning::from_hardware(16, 16, 16, false, false);
         let (changed, _) = linearize_pure_history_ring(ctx, module, func, &lp, 64, tuning)
             .expect("linearize_pure_history_ring should succeed");
         assert!(changed, "expected pure history ring to linearize");
+        let ir_ptr = LLVMPrintModuleToString(module);
+        let ir_str = std::ffi::CStr::from_ptr(ir_ptr)
+            .to_string_lossy()
+            .into_owned();
+        LLVMDisposeMessage(ir_ptr);
+        // For M = 8, `min_n = (8 / 4).clamp(1, 16) == 2`.
+        assert!(
+            ir_str.contains("fir.ge1 = icmp uge i64 %4, 2"),
+            "expected M=8 ring linearize guard to require >= 2 frames:\n{ir_str}"
+        );
 
         let mut msg: *mut std::ffi::c_char = std::ptr::null_mut();
         let invalid = LLVMVerifyModule(
@@ -377,7 +387,7 @@ fn decouple_pure_history_ring_write_declines_output_store_before_ring_store() {
             exit_only_from_exit_block: true,
         };
 
-        let tuning = TargetTuning::from_hardware(16, 16, 16, false);
+        let tuning = TargetTuning::from_hardware(16, 16, 16, false, false);
         let (changed, _) = decouple_pure_history_ring_write(ctx, module, func, &lp, 64, tuning)
             .expect("decouple_pure_history_ring_write should not error");
         assert!(
@@ -520,7 +530,7 @@ fn linearize_pure_history_ring_declines_output_store_before_ring_store() {
             exit_only_from_exit_block: true,
         };
 
-        let tuning = TargetTuning::from_hardware(16, 16, 16, false);
+        let tuning = TargetTuning::from_hardware(16, 16, 16, false, false);
         let (changed, _) = linearize_pure_history_ring(ctx, module, func, &lp, 64, tuning)
             .expect("linearize_pure_history_ring should not error");
         assert!(
@@ -626,7 +636,7 @@ fn decouple_delay_lines_wrapping_eq_iv_omits_nsw_and_verifies() {
             exit_only_from_exit_block: true,
         };
 
-        let tuning = TargetTuning::from_hardware(16, 16, 16, false);
+        let tuning = TargetTuning::from_hardware(16, 16, 16, false, false);
         let (changed, _) = decouple_delay_lines(ctx, module, func, &lp, 64, tuning)
             .expect("decouple_delay_lines should succeed");
         assert!(changed, "expected delay line to decouple");
@@ -872,7 +882,7 @@ fn delay_decouple_passes_map_iv_back_in_loop_body() {
     // `decouple_delay_lines` must all remap `iv.back` into the cloned loop body
     // so SSA dominance holds.
     unsafe {
-        let tuning = TargetTuning::from_hardware(16, 16, 16, false);
+        let tuning = TargetTuning::from_hardware(16, 16, 16, false, false);
         let verify_mod = |module: llvm_sys::prelude::LLVMModuleRef, label: &str| {
             let mut msg = std::ptr::null_mut();
             let failed = LLVMVerifyModule(
@@ -1379,7 +1389,7 @@ fn linearize_pure_history_ring_accepts_xor_half_period_tap() {
             block_set: HashSet::from([body]),
             exit_only_from_exit_block: true,
         };
-        let tuning = TargetTuning::from_hardware(16, 16, 16, false);
+        let tuning = TargetTuning::from_hardware(16, 16, 16, false, false);
         let (changed, _) = linearize_pure_history_ring(ctx, module, func, &lp, 64, tuning)
             .expect("linearize_pure_history_ring should not error");
         assert!(
@@ -1405,6 +1415,225 @@ fn linearize_pure_history_ring_accepts_xor_half_period_tap() {
         }
         if !msg.is_null() {
             LLVMDisposeMessage(msg);
+        }
+
+        LLVMDisposeBuilder(b);
+        LLVMDisposeModule(module);
+        LLVMContextDispose(ctx);
+    }
+}
+
+#[test]
+fn chunk_decouple_enforces_stack_byte_budget_on_arm64_f64_lines() {
+    // 32 `f64` delay lines under ARM64 tuning (`delay_decouple_max_lines() == 64`)
+    // would require `32 * (64 + 64) * 8 = 32,768` bytes (and 64 lines > 64 KiB).
+    // `chunk_decouple` must reject allocations exceeding its 24 KiB stack budget.
+    unsafe {
+        let ctx = LLVMContextCreate();
+        let module = LLVMModuleCreateWithNameInContext(c"dd_stack_budget_test".as_ptr(), ctx);
+        LLVMSetDataLayout(module, c"e-m:e-p:64:64-i64:64-n32:64-S128".as_ptr());
+        let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
+        let f64_ty = LLVMDoubleTypeInContext(ctx);
+        let i64_ty = LLVMInt64TypeInContext(ctx);
+        let mut fn_params = [ptr_ty, ptr_ty, ptr_ty, ptr_ty, i64_ty, i64_ty];
+        let fn_ty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), fn_params.as_mut_ptr(), 6, 0);
+        let func = LLVMAddFunction(module, c"onda_process".as_ptr(), fn_ty);
+        let pre = LLVMAppendBasicBlockInContext(ctx, func, c"pre".as_ptr());
+        let body = LLVMAppendBasicBlockInContext(ctx, func, c"body".as_ptr());
+        let exit = LLVMAppendBasicBlockInContext(ctx, func, c"exit".as_ptr());
+        let b = LLVMCreateBuilderInContext(ctx);
+
+        let state_p = LLVMGetParam(func, 0);
+        let in_p = LLVMGetParam(func, 2);
+        let out_p = LLVMGetParam(func, 3);
+        let w_init = LLVMGetParam(func, 4);
+        let n_val = LLVMGetParam(func, 5);
+
+        let num_lines = 32usize;
+        let ring_len = 256u64;
+        let ring_ty = LLVMArrayType2(f64_ty, ring_len);
+        let ring_bytes = ring_len * 8;
+        let i8_ty = LLVMInt8TypeInContext(ctx);
+        let zero64 = LLVMConstInt(i64_ty, 0, 0);
+
+        LLVMPositionBuilderAtEnd(b, pre);
+        let in_ch = LLVMBuildLoad2(b, ptr_ty, in_p, c"in_ch".as_ptr());
+        let out_ch = LLVMBuildLoad2(b, ptr_ty, out_p, c"out_ch".as_ptr());
+        let mut ring_bases = Vec::with_capacity(num_lines);
+        for k in 0..num_lines {
+            let mut off = [LLVMConstInt(i64_ty, (k as u64) * ring_bytes, 0)];
+            ring_bases.push(LLVMBuildInBoundsGEP2(
+                b,
+                i8_ty,
+                state_p,
+                off.as_mut_ptr(),
+                1,
+                c"rb".as_ptr(),
+            ));
+        }
+        LLVMBuildBr(b, body);
+
+        LLVMPositionBuilderAtEnd(b, body);
+        let iv_phi = LLVMBuildPhi(b, i64_ty, c"iv".as_ptr());
+        let w_phi = LLVMBuildPhi(b, i64_ty, c"w".as_ptr());
+        let mut in_idx = [iv_phi];
+        let in_gep =
+            LLVMBuildInBoundsGEP2(b, f64_ty, in_ch, in_idx.as_mut_ptr(), 1, c"ip".as_ptr());
+        let x = LLVMBuildLoad2(b, f64_ty, in_gep, c"x".as_ptr());
+        let mut acc = LLVMConstReal(f64_ty, 0.0);
+        for &rb in &ring_bases {
+            let mut idxs = [zero64, w_phi];
+            let rp = LLVMBuildInBoundsGEP2(b, ring_ty, rb, idxs.as_mut_ptr(), 2, c"rp".as_ptr());
+            let y = LLVMBuildLoad2(b, f64_ty, rp, c"y".as_ptr());
+            let fb = LLVMBuildFAdd(
+                b,
+                x,
+                LLVMBuildFMul(b, y, LLVMConstReal(f64_ty, 0.5), c"ym".as_ptr()),
+                c"fb".as_ptr(),
+            );
+            LLVMBuildStore(b, fb, rp);
+            acc = LLVMBuildFAdd(b, acc, y, c"acc".as_ptr());
+        }
+        let mut out_idx = [iv_phi];
+        let out_gep =
+            LLVMBuildInBoundsGEP2(b, f64_ty, out_ch, out_idx.as_mut_ptr(), 1, c"op".as_ptr());
+        LLVMBuildStore(b, acc, out_gep);
+
+        let w_next = LLVMBuildAnd(
+            b,
+            LLVMBuildAdd(b, w_phi, LLVMConstInt(i64_ty, 1, 0), c"wp1".as_ptr()),
+            LLVMConstInt(i64_ty, ring_len - 1, 0),
+            c"wn".as_ptr(),
+        );
+        let i_next = LLVMBuildNSWAdd(b, iv_phi, LLVMConstInt(i64_ty, 1, 0), c"inext".as_ptr());
+        let done = LLVMBuildICmp(
+            b,
+            LLVMIntPredicate::LLVMIntEQ,
+            i_next,
+            n_val,
+            c"done".as_ptr(),
+        );
+        LLVMBuildCondBr(b, done, exit, body);
+
+        let mut iv_bs = [pre, body];
+        let mut iv_vs = [zero64, i_next];
+        LLVMAddIncoming(iv_phi, iv_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
+        let mut w_vs = [w_init, w_next];
+        LLVMAddIncoming(w_phi, w_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
+
+        LLVMPositionBuilderAtEnd(b, exit);
+        LLVMBuildRetVoid(b);
+
+        let lp = SimpleLoop {
+            header: body,
+            latch: body,
+            preheader: pre,
+            exit,
+            exit_from: body,
+            continue_on_true: false,
+            blocks: vec![body],
+            block_set: HashSet::from([body]),
+            exit_only_from_exit_block: true,
+        };
+        // ARM64 tuning (`gpr_reg_count = 28` -> `delay_decouple_max_lines() = 64`).
+        let arm64 = TargetTuning::from_hardware(16, 32, 28, true, true);
+        let (changed, _) = decouple_delay_lines(ctx, module, func, &lp, 64, arm64)
+            .expect("decouple_delay_lines should not error");
+        assert!(
+            !changed,
+            "32 f64 lines (32 KiB simultaneous scratch) must decline under 24 KiB stack budget"
+        );
+
+        LLVMDisposeBuilder(b);
+        LLVMDisposeModule(module);
+        LLVMContextDispose(ctx);
+    }
+}
+
+#[test]
+fn symbolic_fp_ub_rounds_affine_fp_fadd_outward_for_f32() {
+    // Regression: in `f32`, `2_147_483_520.0f32 + 65.0f32` rounds upward to
+    // `2_147_483_648.0f32` (`2^31`, saturating `fptosi.sat.i32.f32` to `i32::MAX`
+    // so a subsequent non-`nsw` `add i32 i, 10` wraps negative), while raw `f64`
+    // arithmetic gave `2_147_483_585.0 <= i32::MAX`. Both `(AffineFp, Const)` and
+    // `(AffineFp, AffineFp)` `fadd` arms must round `const_ub` and `bias` outward.
+    unsafe {
+        let ctx = LLVMContextCreate();
+        let module = LLVMModuleCreateWithNameInContext(c"dd_affine_f32_ub".as_ptr(), ctx);
+        let f32_ty = LLVMFloatTypeInContext(ctx);
+        let mut params = [f32_ty];
+        let fn_ty = LLVMFunctionType(f32_ty, params.as_mut_ptr(), 1, 0);
+        let func = LLVMAddFunction(module, c"test_fn".as_ptr(), fn_ty);
+        let pre = LLVMAppendBasicBlockInContext(ctx, func, c"pre".as_ptr());
+        let body = LLVMAppendBasicBlockInContext(ctx, func, c"body".as_ptr());
+        let exit = LLVMAppendBasicBlockInContext(ctx, func, c"exit".as_ptr());
+        let b = LLVMCreateBuilderInContext(ctx);
+
+        let inv = LLVMGetParam(func, 0);
+        let mut mm_params = [f32_ty, f32_ty];
+        let mm_ty = LLVMFunctionType(f32_ty, mm_params.as_mut_ptr(), 2, 0);
+        let min_fn = LLVMAddFunction(module, c"llvm.minimum.f32".as_ptr(), mm_ty);
+        let max_fn = LLVMAddFunction(module, c"llvm.maximum.f32".as_ptr(), mm_ty);
+
+        LLVMPositionBuilderAtEnd(b, pre);
+        LLVMBuildBr(b, body);
+
+        LLVMPositionBuilderAtEnd(b, body);
+        let mut max_args = [inv, LLVMConstReal(f32_ty, 0.0)];
+        let ge0 = LLVMBuildCall2(b, mm_ty, max_fn, max_args.as_mut_ptr(), 2, c"ge0".as_ptr());
+        let mut min_args = [ge0, LLVMConstReal(f32_ty, 2_147_483_520.0)];
+        let clamped = LLVMBuildCall2(
+            b,
+            mm_ty,
+            min_fn,
+            min_args.as_mut_ptr(),
+            2,
+            c"clamp".as_ptr(),
+        );
+        // `(AffineFp, Const)`: `2_147_483_520.0f32 + 65.0f32` -> `2_147_483_648.0f32`.
+        let sum_c = LLVMBuildFAdd(b, clamped, LLVMConstReal(f32_ty, 65.0), c"sc".as_ptr());
+        // `(AffineFp, AffineFp)`: `clamped` + `clamped` with `const_ub = 16_777_216.0` + `1.5`.
+        let mut min_a_args = [ge0, LLVMConstReal(f32_ty, 16_777_216.0)];
+        let ca = LLVMBuildCall2(b, mm_ty, min_fn, min_a_args.as_mut_ptr(), 2, c"ca".as_ptr());
+        let mut min_b_args = [ge0, LLVMConstReal(f32_ty, 1.5)];
+        let cb = LLVMBuildCall2(b, mm_ty, min_fn, min_b_args.as_mut_ptr(), 2, c"cb".as_ptr());
+        let sum_aa = LLVMBuildFAdd(b, ca, cb, c"saa".as_ptr());
+        LLVMBuildBr(b, exit);
+
+        LLVMPositionBuilderAtEnd(b, exit);
+        LLVMBuildRet(b, sum_c);
+
+        let lp = SimpleLoop {
+            header: body,
+            latch: body,
+            preheader: pre,
+            exit,
+            exit_from: body,
+            continue_on_true: false,
+            blocks: vec![body],
+            block_set: HashSet::from([body]),
+            exit_only_from_exit_block: true,
+        };
+
+        match symbolic_fp_ub(sum_c, &lp, 8) {
+            Some(TapUpperBound::AffineFp { const_ub, .. }) => {
+                let ub = const_ub.expect("clamped AffineFp + Const should carry const_ub");
+                assert!(
+                    ub >= 2_147_483_648.0,
+                    "(AffineFp, Const) f32 fadd const_ub must round outward to >= 2^31 (got {ub})"
+                );
+            }
+            other => panic!("expected AffineFp upper bound, got {}", other.is_some()),
+        }
+        match symbolic_fp_ub(sum_aa, &lp, 8) {
+            Some(TapUpperBound::AffineFp { const_ub, .. }) => {
+                let ub = const_ub.expect("clamped AffineFp + AffineFp should carry const_ub");
+                assert!(
+                    ub >= 16_777_218.0,
+                    "(AffineFp, AffineFp) f32 fadd const_ub must round outward to >= 16777218.0 (got {ub})"
+                );
+            }
+            other => panic!("expected AffineFp upper bound, got {}", other.is_some()),
         }
 
         LLVMDisposeBuilder(b);

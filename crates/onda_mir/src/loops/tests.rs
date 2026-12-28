@@ -94,6 +94,7 @@ fn repeated_loops(count: usize) -> Program {
                             else_block: Block {
                                 statements: vec![statement(StatementKind::Break)],
                             },
+                            settled_fallback: false,
                         }),
                         statement(StatementKind::Assign {
                             destination: Place {
@@ -190,6 +191,7 @@ fn resets_belong_to_the_immediately_following_loop_in_the_same_block() {
             statements: vec![first_loop],
         },
         else_block: Block { statements: second },
+        settled_fallback: false,
     }));
     check(&program, &[false, true]);
 }

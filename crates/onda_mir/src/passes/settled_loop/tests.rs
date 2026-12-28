@@ -295,6 +295,7 @@ fn versions_error_smoother_and_hoists_trig_into_settled_branch() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -685,6 +686,7 @@ fn does_not_hoist_reads_of_locals_mutated_by_writable_reference_call() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -1059,6 +1061,7 @@ fn preserves_result_reference_local_without_cloning_or_hoisting() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -1349,6 +1352,7 @@ fn control_output_store_prevents_hoisting_control_mirror_reads() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -1738,6 +1742,7 @@ fn compute_cone_slice_kills_reused_non_cone_temp_before_guard_cloning() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -2018,6 +2023,7 @@ fn does_not_hoist_multi_write_local_across_intervening_read() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -2255,6 +2261,7 @@ fn guards_signed_zero_negation_when_temp_is_overwritten_later_in_loop() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -2482,6 +2489,7 @@ fn skips_nonempty_process_loop_without_corrupting_mir() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -2690,6 +2698,7 @@ fn versions_without_zero_reset_and_omits_redundant_state_commit() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -2894,6 +2903,7 @@ fn emits_signed_zero_guard_when_temp_overwritten_by_invariant_or_sibling_branch(
                         }),
                     ],
                 },
+                settled_fallback: false,
             }));
         } else {
             // %6 = %5 + 1.0 (candidate-dependent, live into @s2 so it stays in the cone),
@@ -3051,6 +3061,7 @@ fn emits_signed_zero_guard_when_temp_overwritten_by_invariant_or_sibling_branch(
                                     else_block: Block {
                                         statements: vec![stmt(StatementKind::Break)],
                                     },
+                                    settled_fallback: false,
                                 }),
                             ],
                         },
@@ -3175,6 +3186,7 @@ fn nested_if_guard_cone_near_local_limit_declines_without_overflowing_locals() {
         else_block: Block {
             statements: nested_branch,
         },
+        settled_fallback: false,
     });
     let loop_body = vec![
         stmt(StatementKind::Assign {
@@ -3331,6 +3343,7 @@ fn nested_if_guard_cone_near_local_limit_declines_without_overflowing_locals() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -3542,6 +3555,7 @@ fn declines_cone_if_with_sibling_assignment_reading_loop_index() {
                 ],
             },
             else_block: Block::default(),
+            settled_fallback: false,
         }),
         stmt(StatementKind::Assign {
             destination: Place::local(LocalId::new(6)),
@@ -3622,6 +3636,7 @@ fn declines_cone_if_with_sibling_assignment_reading_loop_index() {
                                 else_block: Block {
                                     statements: vec![stmt(StatementKind::Break)],
                                 },
+                                settled_fallback: false,
                             }),
                         ],
                     },
@@ -3733,6 +3748,7 @@ fn declines_candidate_when_call_reads_state_between_writes() {
                         value: Rvalue::Use(Value::Constant(ScalarValue::F32(0.0))),
                     })],
                 },
+                settled_fallback: false,
             })
         } else {
             call_stmt
@@ -3883,6 +3899,7 @@ fn declines_candidate_when_call_reads_state_between_writes() {
                                     else_block: Block {
                                         statements: vec![stmt(StatementKind::Break)],
                                     },
+                                    settled_fallback: false,
                                 }),
                             ],
                         },
@@ -4086,6 +4103,7 @@ fn preserves_cond_local_when_read_after_loop() {
                         else_block: Block {
                             statements: vec![stmt(StatementKind::Break)],
                         },
+                        settled_fallback: false,
                     }),
                 ],
             },
@@ -4207,4 +4225,563 @@ fn preserves_cond_local_when_read_after_loop() {
             "settled branch must reuse original cond_local when referenced after loop (pre_init_cond={pre_init_cond})"
         );
     }
+}
+
+#[test]
+fn wrapping_float_phasor_is_not_treated_as_settling_candidate() {
+    let f32_ty = TypeId::new(0);
+    let i32_ty = TypeId::new(1);
+    let bool_ty = TypeId::new(2);
+    let mut program = Program::new(
+        CompileConfig {
+            sample_rate: 48_000.0,
+            block_size: 64,
+        },
+        FunctionId::new(0),
+        FunctionId::new(1),
+    );
+    program.types = vec![
+        Type::Scalar(ScalarType::F32),
+        Type::Scalar(ScalarType::I32),
+        Type::Scalar(ScalarType::Bool),
+    ];
+    program.interface.outputs.push(Output {
+        name: "out1".into(),
+        ty: f32_ty,
+    });
+    program.interface.params.push(Param {
+        enumeration: None,
+        name: "inc".into(),
+        ty: f32_ty,
+        default: crate::ConstantValue::Scalar(ScalarValue::F32(0.01)),
+        range: None,
+        control: crate::ParamControl::default(),
+    });
+    program.state.push(StateSlot {
+        name: "phase".into(),
+        ty: f32_ty,
+        integer_range: None,
+        persistence: StatePersistence::Snapshot,
+        authored: true,
+        pinned: false,
+    });
+    let init = Function {
+        name: "onda_init".into(),
+        kind: FunctionKind::Init,
+        attributes: FunctionAttributes::default(),
+        params: vec![],
+        results: vec![],
+        locals: vec![],
+        body: Block::default(),
+        source: SourceSpan::UNKNOWN,
+    };
+    // `phase = phase + inc; if phase >= 1.0 { phase = phase - 1.0 }; out1 = sin(phase)`
+    let process = Function {
+        name: "onda_process".into(),
+        kind: FunctionKind::Process,
+        attributes: FunctionAttributes::default(),
+        params: process_function_params(i32_ty),
+        results: vec![],
+        locals: vec![
+            Local {
+                name: None,
+                ty: i32_ty,
+                integer_range: None,
+            }, // %0 = frames
+            Local {
+                name: None,
+                ty: i32_ty,
+                integer_range: None,
+            }, // %1 = idx
+            Local {
+                name: None,
+                ty: bool_ty,
+                integer_range: None,
+            }, // %2 = cond
+            Local {
+                name: None,
+                ty: i32_ty,
+                integer_range: None,
+            }, // %3 = frame
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %4 = phase
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %5 = inc
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %6 = next
+            Local {
+                name: None,
+                ty: bool_ty,
+                integer_range: None,
+            }, // %7 = wrap_cond
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %8 = wrapped
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %9 = sin(next)
+        ],
+        body: Block {
+            statements: vec![
+                stmt(StatementKind::Assign {
+                    destination: Place::local(LocalId::new(0)),
+                    value: Rvalue::Load(Place {
+                        base: PlaceBase::Parameter(crate::ParameterId::new(1)),
+                        projections: vec![],
+                    }),
+                }),
+                stmt(StatementKind::Assign {
+                    destination: Place::local(LocalId::new(1)),
+                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
+                }),
+                stmt(StatementKind::Loop {
+                    body: Block {
+                        statements: vec![
+                            stmt(StatementKind::Assign {
+                                destination: Place::local(LocalId::new(2)),
+                                value: Rvalue::Compare {
+                                    op: CompareOp::Less,
+                                    lhs: Value::Local(LocalId::new(1)),
+                                    rhs: Value::Local(LocalId::new(0)),
+                                },
+                            }),
+                            stmt(StatementKind::If {
+                                condition: Value::Local(LocalId::new(2)),
+                                then_block: Block {
+                                    statements: vec![
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(3)),
+                                            value: Rvalue::ProcessFrame {
+                                                offset: Value::Local(LocalId::new(1)),
+                                            },
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(4)),
+                                            value: Rvalue::Load(Place {
+                                                base: PlaceBase::State(StateId::new(0)),
+                                                projections: vec![],
+                                            }),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(5)),
+                                            value: Rvalue::Load(Place {
+                                                base: PlaceBase::Param(crate::ParamId::new(0)),
+                                                projections: vec![],
+                                            }),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(6)),
+                                            value: Rvalue::Binary {
+                                                op: BinaryOp::Add,
+                                                lhs: Value::Local(LocalId::new(4)),
+                                                rhs: Value::Local(LocalId::new(5)),
+                                            },
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(7)),
+                                            value: Rvalue::Compare {
+                                                op: CompareOp::GreaterEqual,
+                                                lhs: Value::Local(LocalId::new(6)),
+                                                rhs: Value::Constant(ScalarValue::F32(1.0)),
+                                            },
+                                        }),
+                                        stmt(StatementKind::If {
+                                            condition: Value::Local(LocalId::new(7)),
+                                            then_block: Block {
+                                                statements: vec![
+                                                    stmt(StatementKind::Assign {
+                                                        destination: Place::local(LocalId::new(8)),
+                                                        value: Rvalue::Binary {
+                                                            op: BinaryOp::Subtract,
+                                                            lhs: Value::Local(LocalId::new(6)),
+                                                            rhs: Value::Constant(ScalarValue::F32(
+                                                                1.0,
+                                                            )),
+                                                        },
+                                                    }),
+                                                    stmt(StatementKind::Assign {
+                                                        destination: Place::local(LocalId::new(6)),
+                                                        value: Rvalue::Use(Value::Local(
+                                                            LocalId::new(8),
+                                                        )),
+                                                    }),
+                                                ],
+                                            },
+                                            else_block: Block::default(),
+                                            settled_fallback: false,
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place {
+                                                base: PlaceBase::State(StateId::new(0)),
+                                                projections: vec![],
+                                            },
+                                            value: Rvalue::Use(Value::Local(LocalId::new(6))),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(9)),
+                                            value: Rvalue::Intrinsic {
+                                                intrinsic: Intrinsic::Sin,
+                                                args: vec![Value::Local(LocalId::new(6))],
+                                            },
+                                        }),
+                                        stmt(StatementKind::OutputStore {
+                                            output: crate::OutputId::new(0),
+                                            element: None,
+                                            bounds: crate::BoundsMode::Clamp,
+                                            frame: Value::Local(LocalId::new(3)),
+                                            value: Value::Local(LocalId::new(9)),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(1)),
+                                            value: Rvalue::Binary {
+                                                op: BinaryOp::Add,
+                                                lhs: Value::Local(LocalId::new(1)),
+                                                rhs: Value::Constant(ScalarValue::I32(1)),
+                                            },
+                                        }),
+                                    ],
+                                },
+                                else_block: Block {
+                                    statements: vec![stmt(StatementKind::Break)],
+                                },
+                                settled_fallback: false,
+                            }),
+                        ],
+                    },
+                }),
+            ],
+        },
+        source: SourceSpan::UNKNOWN,
+    };
+    program.functions = vec![init, process];
+
+    let mut program = crate::validate_owned(program)
+        .expect("initial MIR valid")
+        .into_program();
+    let mut stats = PassStats::default();
+    let changed = version_settled_process_loop(&mut program, &mut stats);
+    assert!(
+        !changed,
+        "wrapping floating-point phasor must not be treated as a settling candidate"
+    );
+}
+
+#[test]
+fn coupled_nonlinear_triangle_lfo_is_not_treated_as_settling_candidate() {
+    // Regression (`adv-settled-triangle-lfo`): a coupled nonlinear oscillator
+    // `(lfo, dir)` where `lfo = lfo + dir * 0.0017` and boundary checks flip
+    // `dir = ±1.0` forms an arithmetically-coupled SCC that never settles and
+    // must not emit dead versioning / `atan2` guards.
+    let f32_ty = TypeId::new(0);
+    let i32_ty = TypeId::new(1);
+    let bool_ty = TypeId::new(2);
+    let mut program = Program::new(
+        CompileConfig {
+            sample_rate: 48_000.0,
+            block_size: 64,
+        },
+        FunctionId::new(0),
+        FunctionId::new(1),
+    );
+    program.types = vec![
+        Type::Scalar(ScalarType::F32),
+        Type::Scalar(ScalarType::I32),
+        Type::Scalar(ScalarType::Bool),
+    ];
+    program.interface.outputs.push(Output {
+        name: "out1".into(),
+        ty: f32_ty,
+    });
+    for name in ["lfo", "dir"] {
+        program.state.push(StateSlot {
+            name: name.into(),
+            ty: f32_ty,
+            integer_range: None,
+            persistence: StatePersistence::Snapshot,
+            authored: true,
+            pinned: false,
+        });
+    }
+    let init = Function {
+        name: "onda_init".into(),
+        kind: FunctionKind::Init,
+        attributes: FunctionAttributes::default(),
+        params: vec![],
+        results: vec![],
+        locals: vec![],
+        body: Block::default(),
+        source: SourceSpan::UNKNOWN,
+    };
+    let process = Function {
+        name: "onda_process".into(),
+        kind: FunctionKind::Process,
+        attributes: FunctionAttributes::default(),
+        params: process_function_params(i32_ty),
+        results: vec![],
+        locals: vec![
+            Local {
+                name: None,
+                ty: i32_ty,
+                integer_range: None,
+            }, // %0 frames
+            Local {
+                name: None,
+                ty: i32_ty,
+                integer_range: None,
+            }, // %1 idx
+            Local {
+                name: None,
+                ty: bool_ty,
+                integer_range: None,
+            }, // %2 cond
+            Local {
+                name: None,
+                ty: i32_ty,
+                integer_range: None,
+            }, // %3 frame
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %4 lfo
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %5 dir
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %6 step
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %7 next_lfo
+            Local {
+                name: None,
+                ty: bool_ty,
+                integer_range: None,
+            }, // %8 hi_cond
+            Local {
+                name: None,
+                ty: bool_ty,
+                integer_range: None,
+            }, // %9 lo_cond
+            Local {
+                name: None,
+                ty: f32_ty,
+                integer_range: None,
+            }, // %10 out_sin
+        ],
+        body: Block {
+            statements: vec![
+                stmt(StatementKind::Assign {
+                    destination: Place::local(LocalId::new(0)),
+                    value: Rvalue::Load(Place {
+                        base: PlaceBase::Parameter(crate::ParameterId::new(1)),
+                        projections: vec![],
+                    }),
+                }),
+                stmt(StatementKind::Assign {
+                    destination: Place::local(LocalId::new(1)),
+                    value: Rvalue::Use(Value::Constant(ScalarValue::I32(0))),
+                }),
+                stmt(StatementKind::Loop {
+                    body: Block {
+                        statements: vec![
+                            stmt(StatementKind::Assign {
+                                destination: Place::local(LocalId::new(2)),
+                                value: Rvalue::Compare {
+                                    op: CompareOp::Less,
+                                    lhs: Value::Local(LocalId::new(1)),
+                                    rhs: Value::Local(LocalId::new(0)),
+                                },
+                            }),
+                            stmt(StatementKind::If {
+                                condition: Value::Local(LocalId::new(2)),
+                                then_block: Block {
+                                    statements: vec![
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(3)),
+                                            value: Rvalue::ProcessFrame {
+                                                offset: Value::Local(LocalId::new(1)),
+                                            },
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(4)),
+                                            value: Rvalue::Load(Place {
+                                                base: PlaceBase::State(StateId::new(0)),
+                                                projections: vec![],
+                                            }),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(5)),
+                                            value: Rvalue::Load(Place {
+                                                base: PlaceBase::State(StateId::new(1)),
+                                                projections: vec![],
+                                            }),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(6)),
+                                            value: Rvalue::Binary {
+                                                op: BinaryOp::Multiply,
+                                                lhs: Value::Local(LocalId::new(5)),
+                                                rhs: Value::Constant(ScalarValue::F32(0.0017)),
+                                            },
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(7)),
+                                            value: Rvalue::Binary {
+                                                op: BinaryOp::Add,
+                                                lhs: Value::Local(LocalId::new(4)),
+                                                rhs: Value::Local(LocalId::new(6)),
+                                            },
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(8)),
+                                            value: Rvalue::Compare {
+                                                op: CompareOp::GreaterEqual,
+                                                lhs: Value::Local(LocalId::new(7)),
+                                                rhs: Value::Constant(ScalarValue::F32(1.0)),
+                                            },
+                                        }),
+                                        stmt(StatementKind::If {
+                                            condition: Value::Local(LocalId::new(8)),
+                                            then_block: Block {
+                                                statements: vec![
+                                                    stmt(StatementKind::Assign {
+                                                        destination: Place::local(LocalId::new(7)),
+                                                        value: Rvalue::Use(Value::Constant(
+                                                            ScalarValue::F32(1.0),
+                                                        )),
+                                                    }),
+                                                    stmt(StatementKind::Assign {
+                                                        destination: Place::local(LocalId::new(5)),
+                                                        value: Rvalue::Use(Value::Constant(
+                                                            ScalarValue::F32(-1.0),
+                                                        )),
+                                                    }),
+                                                ],
+                                            },
+                                            else_block: Block {
+                                                statements: vec![
+                                                    stmt(StatementKind::Assign {
+                                                        destination: Place::local(LocalId::new(9)),
+                                                        value: Rvalue::Compare {
+                                                            op: CompareOp::LessEqual,
+                                                            lhs: Value::Local(LocalId::new(7)),
+                                                            rhs: Value::Constant(ScalarValue::F32(
+                                                                -1.0,
+                                                            )),
+                                                        },
+                                                    }),
+                                                    stmt(StatementKind::If {
+                                                        condition: Value::Local(LocalId::new(9)),
+                                                        then_block: Block {
+                                                            statements: vec![
+                                                                stmt(StatementKind::Assign {
+                                                                    destination: Place::local(
+                                                                        LocalId::new(7),
+                                                                    ),
+                                                                    value: Rvalue::Use(
+                                                                        Value::Constant(
+                                                                            ScalarValue::F32(-1.0),
+                                                                        ),
+                                                                    ),
+                                                                }),
+                                                                stmt(StatementKind::Assign {
+                                                                    destination: Place::local(
+                                                                        LocalId::new(5),
+                                                                    ),
+                                                                    value: Rvalue::Use(
+                                                                        Value::Constant(
+                                                                            ScalarValue::F32(1.0),
+                                                                        ),
+                                                                    ),
+                                                                }),
+                                                            ],
+                                                        },
+                                                        else_block: Block::default(),
+                                                        settled_fallback: false,
+                                                    }),
+                                                ],
+                                            },
+                                            settled_fallback: false,
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place {
+                                                base: PlaceBase::State(StateId::new(0)),
+                                                projections: vec![],
+                                            },
+                                            value: Rvalue::Use(Value::Local(LocalId::new(7))),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place {
+                                                base: PlaceBase::State(StateId::new(1)),
+                                                projections: vec![],
+                                            },
+                                            value: Rvalue::Use(Value::Local(LocalId::new(5))),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(10)),
+                                            value: Rvalue::Intrinsic {
+                                                intrinsic: Intrinsic::Sin,
+                                                args: vec![Value::Local(LocalId::new(7))],
+                                            },
+                                        }),
+                                        stmt(StatementKind::OutputStore {
+                                            output: crate::OutputId::new(0),
+                                            element: None,
+                                            bounds: crate::BoundsMode::Clamp,
+                                            frame: Value::Local(LocalId::new(3)),
+                                            value: Value::Local(LocalId::new(10)),
+                                        }),
+                                        stmt(StatementKind::Assign {
+                                            destination: Place::local(LocalId::new(1)),
+                                            value: Rvalue::Binary {
+                                                op: BinaryOp::Add,
+                                                lhs: Value::Local(LocalId::new(1)),
+                                                rhs: Value::Constant(ScalarValue::I32(1)),
+                                            },
+                                        }),
+                                    ],
+                                },
+                                else_block: Block {
+                                    statements: vec![stmt(StatementKind::Break)],
+                                },
+                                settled_fallback: false,
+                            }),
+                        ],
+                    },
+                }),
+            ],
+        },
+        source: SourceSpan::UNKNOWN,
+    };
+    program.functions = vec![init, process];
+
+    let mut program = crate::validate_owned(program)
+        .expect("initial MIR valid")
+        .into_program();
+    let mut stats = PassStats::default();
+    let changed = version_settled_process_loop(&mut program, &mut stats);
+    assert!(
+        !changed,
+        "coupled nonlinear triangle LFO must not be treated as a settling candidate"
+    );
 }

@@ -24,10 +24,100 @@ pub(super) unsafe fn create_aggressive_jit_target_machine_builder(
     Ok(jtmb)
 }
 
+const MODULE_OPT_PRE_UNROLL_O2: &str = "\
+require<globals-aa>,globalopt,globaldce,elim-avail-extern,rpo-function-attrs,recompute-globalsaa,\
+function<eager-inv>(\
+float2int,lower-constant-intrinsics,\
+loop(loop-rotate<header-duplication;no-prepare-for-lto>,loop-deletion),\
+loop-distribute,inject-tli-mappings,\
+loop-vectorize<no-interleave-forced-only;no-vectorize-forced-only>,\
+infer-alignment,loop-load-elim,instcombine<max-iterations=1;no-verify-fixpoint>,\
+simplifycfg<bonus-inst-threshold=1;forward-switch-cond;switch-range-to-icmp;switch-to-lookup;no-keep-loops;hoist-common-insts;no-hoist-loads-stores-with-cond-faulting;sink-common-insts;speculate-blocks;simplify-cond-branch;no-speculate-unpredictables>,\
+slp-vectorizer,vector-combine,instcombine<max-iterations=1;no-verify-fixpoint>)";
+
+const MODULE_OPT_POST_UNROLL_O2: &str = "\
+function<eager-inv>(\
+loop-unroll<O2>,transform-warning,sroa<preserve-cfg>,infer-alignment,\
+instcombine<max-iterations=1;no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),\
+alignment-from-assumptions,loop-sink,instsimplify,div-rem-pairs,tailcallelim,\
+simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;hoist-loads-stores-with-cond-faulting;no-sink-common-insts;speculate-blocks;simplify-cond-branch;speculate-unpredictables>),\
+globaldce,constmerge,cg-profile,rel-lookup-table-converter";
+
+const MODULE_OPT_PRE_UNROLL_O3: &str = "\
+require<globals-aa>,globalopt,globaldce,elim-avail-extern,rpo-function-attrs,recompute-globalsaa,\
+function<eager-inv>(\
+float2int,lower-constant-intrinsics,chr,\
+loop(loop-rotate<header-duplication;no-prepare-for-lto>,loop-deletion),\
+loop-distribute,inject-tli-mappings,\
+loop-vectorize<no-interleave-forced-only;no-vectorize-forced-only>,\
+infer-alignment,loop-load-elim,instcombine<max-iterations=1;no-verify-fixpoint>,\
+simplifycfg<bonus-inst-threshold=1;forward-switch-cond;switch-range-to-icmp;switch-to-lookup;no-keep-loops;hoist-common-insts;no-hoist-loads-stores-with-cond-faulting;sink-common-insts;speculate-blocks;simplify-cond-branch;no-speculate-unpredictables>,\
+slp-vectorizer,vector-combine,instcombine<max-iterations=1;no-verify-fixpoint>)";
+
+const MODULE_OPT_POST_UNROLL_O3: &str = "\
+function<eager-inv>(\
+loop-unroll<O3>,transform-warning,sroa<preserve-cfg>,infer-alignment,\
+instcombine<max-iterations=1;no-verify-fixpoint>,loop-mssa(licm<allowspeculation>),\
+alignment-from-assumptions,loop-sink,instsimplify,div-rem-pairs,tailcallelim,\
+simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;no-switch-to-lookup;keep-loops;no-hoist-common-insts;hoist-loads-stores-with-cond-faulting;no-sink-common-insts;speculate-blocks;simplify-cond-branch;speculate-unpredictables>),\
+globaldce,constmerge,cg-profile,rel-lookup-table-converter";
+
 pub(super) unsafe fn run_default_pass_pipeline(
     module: LLVMModuleRef,
     tm: LLVMTargetMachineRef,
     opt_level: LLVMCodeGenOptLevel,
+    licm_promotion_cap: Option<u32>,
+) -> Result<(), Diagnostic> {
+    let pipeline = match opt_level {
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelNone => "default<O0>",
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelLess => "default<O1>",
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault => "default<O2>",
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive => "default<O3>",
+    };
+    run_named_pass_pipeline(module, tm, pipeline, licm_promotion_cap)
+}
+
+/// Runs the second half of LLVM's `default<O2>`/`default<O3>` pipeline
+/// (`buildModuleOptimizationPipeline`: vectorization, SLP, unrolling, late
+/// cleanup), optionally re-running `thinlto-pre-link<O*>` first when Stage 2
+/// modified IR, and invoking `before_unroll` right between `slp-vectorizer`/
+/// `vector-combine` and `loop-unroll` so loops calling opaque external vector
+/// math declarations (`@Sleef_*` / `@llvm.{sin,cos,exp,log}.v*`) can disable
+/// full-unrolling before their ~25-instruction polynomial bodies are linked.
+pub(super) unsafe fn run_stage3_optimization_pipeline(
+    module: LLVMModuleRef,
+    tm: LLVMTargetMachineRef,
+    opt_level: LLVMCodeGenOptLevel,
+    licm_promotion_cap: Option<u32>,
+    run_simplification_first: bool,
+    before_unroll: unsafe fn(LLVMModuleRef),
+) -> Result<(), Diagnostic> {
+    let (pre_link, pre_unroll, post_unroll) = match opt_level {
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault => (
+            "thinlto-pre-link<O2>",
+            MODULE_OPT_PRE_UNROLL_O2,
+            MODULE_OPT_POST_UNROLL_O2,
+        ),
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive => (
+            "thinlto-pre-link<O3>",
+            MODULE_OPT_PRE_UNROLL_O3,
+            MODULE_OPT_POST_UNROLL_O3,
+        ),
+        _ => return run_default_pass_pipeline(module, tm, opt_level, licm_promotion_cap),
+    };
+    if run_simplification_first {
+        run_named_pass_pipeline(module, tm, pre_link, licm_promotion_cap)?;
+    }
+    run_named_pass_pipeline(module, tm, pre_unroll, licm_promotion_cap)?;
+    before_unroll(module);
+    run_named_pass_pipeline(module, tm, post_unroll, licm_promotion_cap)
+}
+
+unsafe fn run_named_pass_pipeline(
+    module: LLVMModuleRef,
+    tm: LLVMTargetMachineRef,
+    pipeline: &str,
+    licm_promotion_cap: Option<u32>,
 ) -> Result<(), Diagnostic> {
     let options = LLVMCreatePassBuilderOptions();
     if options.is_null() {
@@ -35,24 +125,20 @@ pub(super) unsafe fn run_default_pass_pipeline(
             "failed to create LLVM pass builder options",
         ));
     }
+    if let Some(cap) = licm_promotion_cap {
+        llvm_sys::transforms::pass_builder::LLVMPassBuilderOptionsSetLicmMssaNoAccForPromotionCap(
+            options, cap,
+        );
+    }
 
-    let pipeline = match opt_level {
-        LLVMCodeGenOptLevel::LLVMCodeGenLevelNone => "default<O0>",
-        LLVMCodeGenOptLevel::LLVMCodeGenLevelLess => "default<O1>",
-        LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault => "default<O2>",
-        LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive => "default<O3>",
-    };
-    let pipeline =
+    let pipeline_cstr =
         CString::new(pipeline).map_err(|_| Diagnostic::internal("invalid pass pipeline string"))?;
-    let run_err = LLVMRunPasses(module, pipeline.as_ptr(), tm, options);
+    let run_err = LLVMRunPasses(module, pipeline_cstr.as_ptr(), tm, options);
     LLVMDisposePassBuilderOptions(options);
 
     if !run_err.is_null() {
         return Err(llvm_error_to_diag(
-            &format!(
-                "failed to run LLVM pass pipeline {}",
-                pipeline.to_string_lossy()
-            ),
+            &format!("failed to run LLVM pass pipeline {pipeline}"),
             run_err,
         ));
     }

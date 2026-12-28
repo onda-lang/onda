@@ -161,17 +161,7 @@ unsafe fn fp_bounds(v: LLVMValueRef, depth: u8) -> FloatBounds {
         return FloatBounds::default();
     }
     let op = LLVMGetInstructionOpcode(inst);
-    let fmf_nnan = match op {
-        LLVMOpcode::LLVMFAdd
-        | LLVMOpcode::LLVMFSub
-        | LLVMOpcode::LLVMFMul
-        | LLVMOpcode::LLVMFDiv
-        | LLVMOpcode::LLVMFRem
-        | LLVMOpcode::LLVMFNeg
-        | LLVMOpcode::LLVMSelect
-        | LLVMOpcode::LLVMCall => (LLVMGetFastMathFlags(inst) & LLVMFastMathNoNaNs) != 0,
-        _ => false,
-    };
+    let fmf_nnan = (super::llvm_ir_utils::get_fast_math_flags(inst) & LLVMFastMathNoNaNs) != 0;
 
     match op {
         LLVMOpcode::LLVMSIToFP => {

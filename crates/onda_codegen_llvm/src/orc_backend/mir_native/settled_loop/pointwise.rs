@@ -152,6 +152,7 @@ pub(super) unsafe fn parallelize_pure_pointwise_settled_loop(
         LLVMDeleteBasicBlock(guard_bb);
         return Ok(false);
     };
+    let exit_guard_bb = LLVMGetInsertBlock(gb);
     redirect_terminator_target(lp.preheader, lp.header, guard_bb);
 
     let mut phi_init_map = HashMap::new();
@@ -162,7 +163,7 @@ pub(super) unsafe fn parallelize_pure_pointwise_settled_loop(
     let par_bb = clone_versioned_loop(
         context,
         &lp,
-        guard_bb,
+        exit_guard_bb,
         gb,
         safe,
         "settled.par",

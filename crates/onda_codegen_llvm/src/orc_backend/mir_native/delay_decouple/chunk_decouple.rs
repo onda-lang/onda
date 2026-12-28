@@ -9,7 +9,8 @@ use llvm_sys::{LLVMIntPredicate, LLVMOpcode, LLVMTypeKind};
 
 use super::super::inline_math::mark_likely_branch;
 use super::super::llvm_ir_utils::{
-    attach_parallel_loop_metadata, const_u64_val, has_external_use_in_other_block,
+    abi_alignment, abi_byte_size, attach_parallel_loop_metadata, const_u64_val,
+    emit_lifetime_marker, has_external_use_in_other_block,
 };
 use super::super::loop_distribute::{
     classify_mem_access, match_canonical_iv, AudioAliasGuardPlan, MemAccess,
@@ -112,6 +113,8 @@ pub(super) unsafe fn decouple_delay_lines(
     let mut has_local_alloca_writes = false;
     let mut audio_writes: Vec<(LLVMValueRef, u64)> = Vec::new();
     let mut audio_reads: Vec<(LLVMValueRef, u64)> = Vec::new();
+    let mut common_audio_offset: Option<Option<LLVMValueRef>> = None;
+    let mut common_audio_elem_bytes: Option<u64> = None;
 
     let mut pos = 0usize;
     let mut inst = LLVMGetFirstInstruction(bb);
@@ -163,8 +166,24 @@ pub(super) unsafe fn decouple_delay_lines(
                         MemAccess::AudioOutput {
                             base,
                             elem_bytes,
-                            offset: None,
+                            offset,
                         } => {
+                            if offset.is_some() {
+                                if let Some(prev_off) = common_audio_offset {
+                                    if prev_off != offset
+                                        || common_audio_elem_bytes != Some(elem_bytes)
+                                    {
+                                        return Ok((false, false));
+                                    }
+                                } else {
+                                    common_audio_offset = Some(offset);
+                                    common_audio_elem_bytes = Some(elem_bytes);
+                                }
+                            } else if common_audio_offset.is_some_and(|o| o.is_some()) {
+                                return Ok((false, false));
+                            } else {
+                                common_audio_offset = Some(None);
+                            }
                             if let Some(&(_, prev_eb)) =
                                 audio_writes.iter().find(|&&(b, _)| b == base)
                             {
@@ -178,8 +197,24 @@ pub(super) unsafe fn decouple_delay_lines(
                         MemAccess::AudioInput {
                             base,
                             elem_bytes,
-                            offset: None,
+                            offset,
                         } => {
+                            if offset.is_some() {
+                                if let Some(prev_off) = common_audio_offset {
+                                    if prev_off != offset
+                                        || common_audio_elem_bytes != Some(elem_bytes)
+                                    {
+                                        return Ok((false, false));
+                                    }
+                                } else {
+                                    common_audio_offset = Some(offset);
+                                    common_audio_elem_bytes = Some(elem_bytes);
+                                }
+                            } else if common_audio_offset.is_some_and(|o| o.is_some()) {
+                                return Ok((false, false));
+                            } else {
+                                common_audio_offset = Some(None);
+                            }
                             if let Some(&(_, prev_eb)) =
                                 audio_reads.iter().find(|&&(b, _)| b == base)
                             {
@@ -189,9 +224,6 @@ pub(super) unsafe fn decouple_delay_lines(
                             } else {
                                 audio_reads.push((base, elem_bytes));
                             }
-                        }
-                        MemAccess::AudioOutput { .. } | MemAccess::AudioInput { .. } => {
-                            return Ok((false, false));
                         }
                         MemAccess::Unknown => return Ok((false, false)),
                         _ => {}
@@ -419,12 +451,15 @@ pub(super) unsafe fn decouple_delay_lines(
         None
     };
 
-    // 4. Allocate 32-byte-aligned `[chunk_size+1 x T]` / `[chunk_size x T]` buffers in entry block.
-    let entry_bb = LLVMGetEntryBasicBlock(function);
-    let eb = LLVMCreateBuilderInContext(context);
-    LLVMPositionBuilderBefore(eb, LLVMGetFirstInstruction(entry_bb));
-    let mut rd_allocas: Vec<LLVMValueRef> = Vec::with_capacity(lines.len());
-    let mut wr_allocas: Vec<LLVMValueRef> = Vec::with_capacity(lines.len());
+    // Cap simultaneous scratch stack allocation well within Onda's 64 KiB
+    // call-path stack budget across all targets (e.g. 64 f64 lines on ARM64
+    // would otherwise allocate 66 KiB simultaneously across the chunk loop).
+    const MAX_CHUNK_DECOUPLE_SCRATCH_BYTES: u64 = 24 * 1024;
+    let dl = llvm_sys::target::LLVMGetModuleDataLayout(module);
+    let mut planned_scratch_specs: Vec<(LLVMTypeRef, LLVMTypeRef, u64, u64, u32)> =
+        Vec::with_capacity(lines.len());
+    let mut line_access_aligns: Vec<u32> = Vec::with_capacity(lines.len());
+    let mut total_scratch_bytes: u64 = 0;
     for line in &lines {
         let rd_len = if line.delay_phi.is_some() {
             chunk_size + 1
@@ -432,11 +467,59 @@ pub(super) unsafe fn decouple_delay_lines(
             chunk_size
         };
         let rd_ty = LLVMArrayType2(line.sag.elem_ty, rd_len);
-        let rd = LLVMBuildAlloca(eb, rd_ty, c"dd.rd".as_ptr());
-        LLVMSetAlignment(rd, tuning.chunk_buffer_align());
         let wr_ty = LLVMArrayType2(line.sag.elem_ty, chunk_size);
+        let Some(rd_bytes) = abi_byte_size(dl, rd_ty) else {
+            return Ok((false, false));
+        };
+        let Some(wr_bytes) = abi_byte_size(dl, wr_ty) else {
+            return Ok((false, false));
+        };
+        let Some(elem_abi_size) = abi_byte_size(dl, line.sag.elem_ty).filter(|&sz| sz > 0) else {
+            return Ok((false, false));
+        };
+        let elem_align = abi_alignment(dl, line.sag.elem_ty).unwrap_or(1);
+        let buf_align = tuning.chunk_buffer_align().max(elem_align);
+        let stride_align = 1u32
+            .checked_shl(elem_abi_size.trailing_zeros())
+            .unwrap_or(1u32 << 31);
+        let orig_ring_align = match (
+            LLVMGetAlignment(line.load_inst),
+            LLVMGetAlignment(line.store_inst),
+        ) {
+            (0, 0) => elem_align,
+            (a, 0) => a,
+            (0, b) => b,
+            (a, b) => a.min(b),
+        };
+        let access_align = buf_align.min(stride_align).min(orig_ring_align).max(1);
+        let Some(next_total) = total_scratch_bytes
+            .checked_add(rd_bytes)
+            .and_then(|s| s.checked_add(wr_bytes))
+        else {
+            return Ok((false, false));
+        };
+        if next_total > MAX_CHUNK_DECOUPLE_SCRATCH_BYTES {
+            return Ok((false, false));
+        }
+        total_scratch_bytes = next_total;
+        planned_scratch_specs.push((rd_ty, wr_ty, rd_bytes, wr_bytes, buf_align));
+        line_access_aligns.push(access_align);
+    }
+
+    // 4. Allocate aligned `[chunk_size+1 x T]` / `[chunk_size x T]` buffers in entry block.
+    let entry_bb = LLVMGetEntryBasicBlock(function);
+    let eb = LLVMCreateBuilderInContext(context);
+    LLVMPositionBuilderBefore(eb, LLVMGetFirstInstruction(entry_bb));
+    let mut rd_allocas: Vec<LLVMValueRef> = Vec::with_capacity(lines.len());
+    let mut wr_allocas: Vec<LLVMValueRef> = Vec::with_capacity(lines.len());
+    let mut scratch_lifetimes: Vec<(LLVMValueRef, u64)> = Vec::with_capacity(lines.len() * 2);
+    for (rd_ty, wr_ty, rd_bytes, wr_bytes, buf_align) in planned_scratch_specs {
+        let rd = LLVMBuildAlloca(eb, rd_ty, c"dd.rd".as_ptr());
+        LLVMSetAlignment(rd, buf_align);
         let wr = LLVMBuildAlloca(eb, wr_ty, c"dd.wr".as_ptr());
-        LLVMSetAlignment(wr, tuning.chunk_buffer_align());
+        LLVMSetAlignment(wr, buf_align);
+        scratch_lifetimes.push((rd, rd_bytes));
+        scratch_lifetimes.push((wr, wr_bytes));
         rd_allocas.push(rd);
         wr_allocas.push(wr);
     }
@@ -508,11 +591,16 @@ pub(super) unsafe fn decouple_delay_lines(
             );
         }
     }
+    // Erase `ph_term` before emitting the audio alias guard so multi-channel
+    // (`W + R > 6`) pairwise fallback blocks can split `lp.preheader` cleanly.
+    LLVMInstructionEraseFromParent(ph_term);
+    LLVMPositionBuilderAtEnd(b, lp.preheader);
     if let Some(ref ag_plan) = audio_guard {
         if let Some(ag) = ag_plan.emit(context, module, b, &iv) {
             ok = LLVMBuildAnd(b, ok, ag, c"dd.aok".as_ptr());
         }
     }
+    let guard_exit_bb = LLVMGetInsertBlock(b);
 
     let dd_pre = LLVMAppendBasicBlockInContext(context, function, c"dd.pre".as_ptr());
     let dd_chunk = LLVMAppendBasicBlockInContext(context, function, c"dd.chunk".as_ptr());
@@ -522,9 +610,11 @@ pub(super) unsafe fn decouple_delay_lines(
 
     let gbr = LLVMBuildCondBr(b, ok, dd_pre, bb);
     mark_likely_branch(context, gbr);
-    LLVMInstructionEraseFromParent(ph_term);
 
     LLVMPositionBuilderAtEnd(b, dd_pre);
+    for &(alloca, bytes) in &scratch_lifetimes {
+        emit_lifetime_marker(context, module, b, alloca, bytes, true);
+    }
     LLVMBuildBr(b, dd_chunk);
 
     // 6. Outer chunk header `dd.chunk`:
@@ -790,7 +880,7 @@ pub(super) unsafe fn decouple_delay_lines(
                 c"dy.rp".as_ptr(),
             );
             let prev_val = LLVMBuildLoad2(b, line.sag.elem_ty, ring_y_ptr, c"dy.pv".as_ptr());
-            LLVMSetAlignment(prev_val, line.sag.elem_bytes as u32);
+            LLVMSetAlignment(prev_val, line_access_aligns[i]);
             let (cmp_a, cmp_b) = match LLVMGetTypeKind(line.sag.elem_ty) {
                 LLVMTypeKind::LLVMFloatTypeKind => {
                     let i32_ty = LLVMInt32TypeInContext(context);
@@ -931,7 +1021,7 @@ pub(super) unsafe fn decouple_delay_lines(
                 c"dd.yp".as_ptr(),
             );
             let yv = LLVMBuildLoad2(b, line.sag.elem_ty, p0, c"dd.yv".as_ptr());
-            LLVMSetAlignment(yv, line.sag.elem_bytes as u32);
+            LLVMSetAlignment(yv, line_access_aligns[i]);
             inner_map.insert(y_phi, yv);
         }
         let mut idx1 = [k_i64];
@@ -944,7 +1034,7 @@ pub(super) unsafe fn decouple_delay_lines(
             c"dd.np".as_ptr(),
         );
         let nv = LLVMBuildLoad2(b, line.sag.elem_ty, p1, c"dd.nv".as_ptr());
-        LLVMSetAlignment(nv, line.sag.elem_bytes as u32);
+        LLVMSetAlignment(nv, line_access_aligns[i]);
         inner_map.insert(line.load_inst, nv);
     }
 
@@ -986,7 +1076,7 @@ pub(super) unsafe fn decouple_delay_lines(
                 c"dd.wp".as_ptr(),
             );
             let st = LLVMBuildStore(b, mapped_val, wp);
-            LLVMSetAlignment(st, line.sag.elem_bytes as u32);
+            LLVMSetAlignment(st, line_access_aligns[li]);
             cur = LLVMGetNextInstruction(cur);
             continue;
         }
@@ -1104,7 +1194,7 @@ pub(super) unsafe fn decouple_delay_lines(
                 c"dd.ynp".as_ptr(),
             );
             let yv = LLVMBuildLoad2(b, line.sag.elem_ty, yp, c"dd.yn".as_ptr());
-            LLVMSetAlignment(yv, line.sag.elem_bytes as u32);
+            LLVMSetAlignment(yv, line_access_aligns[i]);
             y_next_vals.push(Some(yv));
         } else if load_live_outs[i] {
             let last_idx = LLVMBuildSub(
@@ -1123,7 +1213,7 @@ pub(super) unsafe fn decouple_delay_lines(
                 c"dd.lnp".as_ptr(),
             );
             let lv = LLVMBuildLoad2(b, line.sag.elem_ty, lp_p, c"dd.ln".as_ptr());
-            LLVMSetAlignment(lv, line.sag.elem_bytes as u32);
+            LLVMSetAlignment(lv, line_access_aligns[i]);
             y_next_vals.push(Some(lv));
         } else {
             y_next_vals.push(None);
@@ -1196,6 +1286,9 @@ pub(super) unsafe fn decouple_delay_lines(
 
     // 9. Wire `dd.exit -> lp.exit`.
     LLVMPositionBuilderAtEnd(b, dd_exit);
+    for &(alloca, bytes) in &scratch_lifetimes {
+        emit_lifetime_marker(context, module, b, alloca, bytes, false);
+    }
     LLVMBuildBr(b, lp.exit);
 
     let mut exit_map: HashMap<LLVMValueRef, LLVMValueRef> = HashMap::new();
@@ -1221,5 +1314,6 @@ pub(super) unsafe fn decouple_delay_lines(
     });
 
     LLVMDisposeBuilder(b);
+    super::super::settled_loop::retarget_header_phis(context, bb, lp.preheader, guard_exit_bb);
     Ok((true, is_pure_simd_inner))
 }

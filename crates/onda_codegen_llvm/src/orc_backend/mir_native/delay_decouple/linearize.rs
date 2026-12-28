@@ -9,13 +9,15 @@ use llvm_sys::{LLVMIntPredicate, LLVMOpcode};
 
 use super::super::inline_math::mark_likely_branch;
 use super::super::llvm_ir_utils::{
-    attach_parallel_loop_metadata, const_u64_val, has_external_use_in_other_block,
+    abi_byte_size, attach_parallel_loop_metadata, const_u64_val, emit_lifetime_marker,
+    has_external_use_in_other_block,
 };
 use super::super::loop_distribute::{
     classify_mem_access, match_canonical_iv, root_pointer, AudioAliasGuardPlan, MemAccess,
 };
 use super::super::settled_loop::{
-    can_wire_exit_edge, fn_name, header_phis, is_pure_math_callee_name, wire_exit_edge, SimpleLoop,
+    can_wire_exit_edge, fn_name, header_phis, is_pure_math_callee_name, retarget_header_phis,
+    wire_exit_edge, SimpleLoop,
 };
 use super::super::target_tuning::TargetTuning;
 use super::ring_utils::{
@@ -242,7 +244,9 @@ pub(super) unsafe fn linearize_pure_history_ring(
     let entry_bb = LLVMGetEntryBasicBlock(function);
     let eb = LLVMCreateBuilderInContext(context);
     LLVMPositionBuilderBefore(eb, LLVMGetFirstInstruction(entry_bb));
+    let dl = llvm_sys::target::LLVMGetModuleDataLayout(module);
     let win_arr_ty = LLVMArrayType2(sag.elem_ty, win_len);
+    let win_bytes = abi_byte_size(dl, win_arr_ty).unwrap_or(0);
     let win_alloca = LLVMBuildAlloca(eb, win_arr_ty, c"fir.win".as_ptr());
     LLVMSetAlignment(win_alloca, tuning.chunk_buffer_align());
     LLVMDisposeBuilder(eb);
@@ -253,7 +257,9 @@ pub(super) unsafe fn linearize_pure_history_ring(
     let lin_body = LLVMAppendBasicBlockInContext(context, function, c"fir.body".as_ptr());
     let lin_post = LLVMAppendBasicBlockInContext(context, function, c"fir.post".as_ptr());
 
-    // Guard in `lp.preheader`: `1 <= N <= max_block && idx_init < M`.
+    // Guard in `lp.preheader`: `min_n <= N <= max_block && idx_init < M`, where
+    // `min_n` amortizes copying `M - 1` ring history elements on sub-block calls.
+    let min_n = (m / 4).clamp(1, 16);
     LLVMPositionBuilderBefore(b, ph_term);
     let n_val = if !LLVMIsAConstantInt(iv.init).is_null() && LLVMConstIntGetZExtValue(iv.init) == 0
     {
@@ -279,7 +285,7 @@ pub(super) unsafe fn linearize_pure_history_ring(
             b,
             LLVMIntPredicate::LLVMIntUGE,
             n_i64,
-            LLVMConstInt(i64_ty, 1, 0),
+            LLVMConstInt(i64_ty, min_n, 0),
             c"fir.ge1".as_ptr(),
         ),
         c"fir.pos".as_ptr(),
@@ -306,16 +312,19 @@ pub(super) unsafe fn linearize_pure_history_ring(
     );
     // Pre-copying `in1[0..N]` into `win` before writing `out1[0..N]` requires
     // `out1 == in1` (same-width in-place) or `|out1 - in1| >= N * elem_bytes` (no partial overlap).
+    LLVMInstructionEraseFromParent(ph_term);
+    LLVMPositionBuilderAtEnd(b, lp.preheader);
     if let Some(ag) = audio_guard.emit(context, module, b, &iv) {
         ok = LLVMBuildAnd(b, ok, ag, c"fir.aok".as_ptr());
     }
+    let guard_exit_bb = LLVMGetInsertBlock(b);
     let gbr = LLVMBuildCondBr(b, ok, lin_pre, bb);
     mark_likely_branch(context, gbr);
-    LLVMInstructionEraseFromParent(ph_term);
 
     // `lin_pre`: copy `M - 1` history elements into `win[0..M-1]`, then `memcpy`
     // `N` input samples into `win[M-1 .. M-1+N]`.
     LLVMPositionBuilderAtEnd(b, lin_pre);
+    emit_lifetime_marker(context, module, b, win_alloca, win_bytes, true);
     let hist_start = LLVMBuildAnd(
         b,
         LLVMBuildAdd(
@@ -551,6 +560,7 @@ pub(super) unsafe fn linearize_pure_history_ring(
         false,
     )?;
     LLVMPositionBuilderAtEnd(b, post_done);
+    emit_lifetime_marker(context, module, b, win_alloca, win_bytes, false);
     LLVMBuildBr(b, lp.exit);
 
     // Wire exit PHIs in `lp.exit`.
@@ -565,5 +575,6 @@ pub(super) unsafe fn linearize_pure_history_ring(
     });
     let _ = load_lags;
     LLVMDisposeBuilder(b);
+    retarget_header_phis(context, bb, lp.preheader, guard_exit_bb);
     Ok((true, true))
 }

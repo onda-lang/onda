@@ -1036,6 +1036,7 @@ fn integer_ranges_preserve_unmodified_branch_and_loop_state() {
                 statements: vec![assign(1, 3)],
             },
             else_block: Block::default(),
+            settled_fallback: false,
         }),
         copy(2, 1),
         statement(StatementKind::Loop {

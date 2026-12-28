@@ -857,6 +857,7 @@ fn rejects_result_function_when_only_one_if_branch_returns() {
                 }],
             },
             else_block: crate::Block::default(),
+            settled_fallback: false,
         },
         source: SourceSpan::UNKNOWN,
     });
@@ -887,6 +888,7 @@ fn accepts_result_function_when_both_if_branches_return() {
             condition: Value::Constant(ScalarValue::Bool(true)),
             then_block: return_block(1.0),
             else_block: return_block(2.0),
+            settled_fallback: false,
         },
         source: SourceSpan::UNKNOWN,
     });
@@ -2474,6 +2476,7 @@ fn rejects_local_not_assigned_on_every_fallthrough_branch() {
                     }],
                 },
                 else_block: crate::Block::default(),
+                settled_fallback: false,
             },
             source: SourceSpan::UNKNOWN,
         },
@@ -2545,6 +2548,7 @@ fn accepts_local_assigned_on_both_fallthrough_branches() {
                 else_block: crate::Block {
                     statements: vec![assignment(2.0)],
                 },
+                settled_fallback: false,
             },
             source: SourceSpan::UNKNOWN,
         },

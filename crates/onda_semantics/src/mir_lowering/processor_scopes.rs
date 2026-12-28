@@ -210,6 +210,7 @@ impl FunctionLowerer<'_> {
                     condition: Value::Local(processor.initialized),
                     then_block: completion,
                     else_block: MirBlock::default(),
+                    settled_fallback: false,
                 },
                 location.clone(),
             );

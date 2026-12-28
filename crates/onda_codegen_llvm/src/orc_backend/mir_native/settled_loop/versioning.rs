@@ -10,9 +10,9 @@ use llvm_sys::{LLVMOpcode, LLVMRealPredicate, LLVMTypeKind};
 use super::cfg::{
     build_bit_eq, can_wire_exit_edge, clone_loop_blocks, clone_versioned_loop, fn_name,
     header_phis, is_comparable_scalar_or_vec, is_defined_in_loop, is_fp_scalar_or_vec,
-    is_zero_fp_const, phi_incoming_for, redirect_terminator_target, reduce_i1_and,
-    replace_phi_incoming_edge, splat_fp_const, unconditional_loop_blocks, wire_exit_edge,
-    SimpleLoop,
+    is_zero_fp_const, loop_instruction_count, phi_incoming_for, redirect_terminator_target,
+    reduce_i1_and, replace_phi_incoming_edge, splat_fp_const, unconditional_loop_blocks,
+    wire_exit_edge, SimpleLoop,
 };
 use super::state_promote::constant_state_offset;
 
@@ -246,6 +246,20 @@ pub(super) unsafe fn version_invariant_assigned_loop(
         return None;
     }
 
+    // For large multi-block loops (e.g. `DualWindow` pitch shifter with 21
+    // blocks and per-sample `expf`/`cosf` calls), cloning the entire loop into
+    // `inv.*` plus keeping the unpeeled fallback triples code size and doubles
+    // callee-saved spills without unlocking vectorization or settled-loop
+    // passes. Only version large multi-block loops when replacing `inv_phis`
+    // directly feeds a Pass B smoother candidate; otherwise leave peeling to
+    // LLVM's cost-modeled `LoopPeel`.
+    let compact_or_single = lp.blocks.len() == 1
+        || (lp.blocks.len() <= 4 && loop_instruction_count(lp) <= 350)
+        || (lp.blocks.len() <= 8 && inv_phi_controls_loop_branch(lp));
+    if !compact_or_single && !inv_phis_feed_smoother(lp, &phis, &phi_back, &inv_phis) {
+        return None;
+    }
+
     let guard_bb = LLVMInsertBasicBlockInContext(context, lp.header, c"inv.guard".as_ptr());
     redirect_terminator_target(lp.preheader, lp.header, guard_bb);
     let gb = LLVMCreateBuilderInContext(context);
@@ -278,6 +292,90 @@ pub(super) unsafe fn version_invariant_assigned_loop(
     );
     LLVMDisposeBuilder(gb);
     Some((new_header, lp.header))
+}
+
+/// Returns `true` if any non-`inv_phi` FP header PHI in `lp` has a pure
+/// unconditional smoother step cone (with `inv_phis` allowed as leaves) that
+/// actually depends on an `inv_phi` and is not a wrapping phasor.
+unsafe fn inv_phis_feed_smoother(
+    lp: &SimpleLoop,
+    phis: &[LLVMValueRef],
+    phi_back: &HashMap<LLVMValueRef, LLVMValueRef>,
+    inv_phis: &[LLVMValueRef],
+) -> bool {
+    let inv_set: HashSet<LLVMValueRef> = inv_phis.iter().copied().collect();
+    let mut cands: HashSet<LLVMValueRef> = phis
+        .iter()
+        .copied()
+        .filter(|&p| {
+            !inv_set.contains(&p)
+                && is_fp_scalar_or_vec(LLVMTypeOf(p))
+                && is_defined_in_loop(phi_back[&p], &lp.block_set)
+        })
+        .collect();
+    if cands.is_empty() {
+        return false;
+    }
+    // For header-exiting loops (`lp.exit_from != lp.latch`, e.g. 2x-unrolled),
+    // only `lp.header` is guaranteed to execute on iteration 0 before exit.
+    let must_exec = if lp.exit_from == lp.latch {
+        unconditional_loop_blocks(lp)
+    } else {
+        HashSet::from([lp.header])
+    };
+    let mut allowed: HashSet<LLVMValueRef> = cands.union(&inv_set).copied().collect();
+    loop {
+        let mut to_remove = Vec::new();
+        for &phi in &cands {
+            let mut visited = HashSet::new();
+            let mut order = Vec::new();
+            if !collect_step_cone(
+                phi_back[&phi],
+                lp,
+                &must_exec,
+                &allowed,
+                &mut visited,
+                &mut order,
+            ) {
+                to_remove.push(phi);
+            }
+        }
+        if to_remove.is_empty() {
+            break;
+        }
+        for p in to_remove {
+            cands.remove(&p);
+            allowed.remove(&p);
+        }
+    }
+    for &phi in &cands {
+        let back = phi_back[&phi];
+        if is_wrapping_or_linear_phasor(phi, back, lp) {
+            continue;
+        }
+        let mut visited = HashSet::new();
+        let mut order = Vec::new();
+        if !collect_step_cone(back, lp, &must_exec, &allowed, &mut visited, &mut order) {
+            continue;
+        }
+        if inv_set.contains(&back) {
+            return true;
+        }
+        for inst in order {
+            let n_ops = LLVMGetNumOperands(inst) as u32;
+            let lim = if LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMCall {
+                n_ops.saturating_sub(1)
+            } else {
+                n_ops
+            };
+            for oi in 0..lim {
+                if inv_set.contains(&LLVMGetOperand(inst, oi)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Check if an instruction inside `lp` is pure & eligible to belong to a
@@ -389,6 +487,67 @@ unsafe fn unwrap_add_zero(
 
 /// Classify all uses of `val` (possibly extracted at `lane`) inside `lp` as
 /// exact additive anchors against loop-invariant bases.
+/// Find a loop-invariant additive anchor term inside `expr`: either `expr`
+/// itself if it is loop-invariant, or an invariant leaf reachable through a
+/// short `reassoc` `fadd`/`fsub` chain (handling LLVM `Reassociate` reordering
+/// `loop_val + (inv_base - e)` into `(loop_val + inv_base) - e`). Returns
+/// `(base, base_is_negated)`.
+pub(super) unsafe fn find_invariant_anchor_base(
+    expr: LLVMValueRef,
+    outer_fmf: u32,
+    lp: &SimpleLoop,
+) -> Option<(LLVMValueRef, bool)> {
+    if !is_defined_in_loop(expr, &lp.block_set) {
+        return Some((expr, false));
+    }
+    if (outer_fmf & llvm_sys::LLVMFastMathAllowReassoc) == 0 {
+        return None;
+    }
+    let mut cur = expr;
+    for _ in 0..4 {
+        let inst = LLVMIsAInstruction(cur);
+        if inst.is_null() || !lp.block_set.contains(&LLVMGetInstructionParent(inst)) {
+            return None;
+        }
+        let op = LLVMGetInstructionOpcode(inst);
+        if !matches!(op, LLVMOpcode::LLVMFAdd | LLVMOpcode::LLVMFSub) {
+            return None;
+        }
+        if (super::super::llvm_ir_utils::get_fast_math_flags(inst)
+            & llvm_sys::LLVMFastMathAllowReassoc)
+            == 0
+        {
+            return None;
+        }
+        match op {
+            LLVMOpcode::LLVMFAdd => {
+                let a = LLVMGetOperand(inst, 0);
+                let b = LLVMGetOperand(inst, 1);
+                if !is_defined_in_loop(b, &lp.block_set) {
+                    return Some((b, false));
+                }
+                if !is_defined_in_loop(a, &lp.block_set) {
+                    return Some((a, false));
+                }
+                cur = a;
+            }
+            LLVMOpcode::LLVMFSub => {
+                let a = LLVMGetOperand(inst, 0);
+                let b = LLVMGetOperand(inst, 1);
+                if !is_defined_in_loop(b, &lp.block_set) {
+                    return Some((b, true));
+                }
+                if !is_defined_in_loop(a, &lp.block_set) {
+                    return Some((a, false));
+                }
+                cur = a;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 unsafe fn collect_anchor_uses(
     val: LLVMValueRef,
     lane: Option<u32>,
@@ -416,14 +575,16 @@ unsafe fn collect_anchor_uses(
                     let a = LLVMGetOperand(uinst, 0);
                     let b = LLVMGetOperand(uinst, 1);
                     let other = if a == val { b } else { a };
-                    if is_defined_in_loop(other, &lp.block_set) {
+                    let Some((base, base_neg)) =
+                        find_invariant_anchor_base(other, LLVMGetFastMathFlags(uinst), lp)
+                    else {
                         return false;
-                    }
+                    };
                     let anchor = DecayAnchor {
                         lane,
                         scale: None,
-                        base: other,
-                        is_sub: false,
+                        base,
+                        is_sub: base_neg,
                     };
                     if !anchors.contains(&anchor) {
                         anchors.push(anchor);
@@ -432,23 +593,30 @@ unsafe fn collect_anchor_uses(
                 LLVMOpcode::LLVMFSub => {
                     let a = LLVMGetOperand(uinst, 0);
                     let b = LLVMGetOperand(uinst, 1);
-                    if b == val && !is_defined_in_loop(a, &lp.block_set) {
+                    let fmf = LLVMGetFastMathFlags(uinst);
+                    if b == val {
+                        let Some((base, base_neg)) = find_invariant_anchor_base(a, fmf, lp) else {
+                            return false;
+                        };
                         let anchor = DecayAnchor {
                             lane,
                             scale: None,
-                            base: a,
-                            is_sub: true,
+                            base,
+                            is_sub: !base_neg,
                         };
                         if !anchors.contains(&anchor) {
                             anchors.push(anchor);
                         }
-                    } else if a == val && !is_defined_in_loop(b, &lp.block_set) {
+                    } else if a == val {
                         // `val - base == -base` iff `-(base - val) == -base` iff `base - val == base`.
+                        let Some((base, base_neg)) = find_invariant_anchor_base(b, fmf, lp) else {
+                            return false;
+                        };
                         let anchor = DecayAnchor {
                             lane,
                             scale: None,
-                            base: b,
-                            is_sub: true,
+                            base,
+                            is_sub: !base_neg,
                         };
                         if !anchors.contains(&anchor) {
                             anchors.push(anchor);
@@ -955,7 +1123,13 @@ pub(super) unsafe fn version_settled_loop(
         return (false, None);
     }
 
-    let must_exec = unconditional_loop_blocks(lp);
+    // For header-exiting loops (`lp.exit_from != lp.latch`, e.g. 2x-unrolled),
+    // only `lp.header` is guaranteed to execute on iteration 0 before exit.
+    let must_exec = if lp.exit_from == lp.latch {
+        unconditional_loop_blocks(lp)
+    } else {
+        HashSet::from([lp.header])
+    };
     loop {
         let mut to_remove = Vec::new();
         for &phi in &candidates {
@@ -993,6 +1167,7 @@ pub(super) unsafe fn version_settled_loop(
             cand_list.iter().enumerate().map(|(i, &p)| (p, i)).collect();
         let nc = cand_list.len();
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nc];
+        let mut arith_deps: Vec<HashSet<usize>> = vec![HashSet::new(); nc];
         let mut has_nonlinear = vec![false; nc];
         for (ci, &phi) in cand_list.iter().enumerate() {
             let mut visited = HashSet::new();
@@ -1005,6 +1180,14 @@ pub(super) unsafe fn version_settled_loop(
                 &mut visited,
                 &mut order,
             );
+            let mut val_data: HashMap<LLVMValueRef, HashSet<usize>> = HashMap::new();
+            let mut val_arith: HashMap<LLVMValueRef, HashSet<usize>> = HashMap::new();
+            for (j, &cand_phi) in cand_list.iter().enumerate() {
+                let mut ds = HashSet::new();
+                ds.insert(j);
+                val_data.insert(cand_phi, ds);
+                val_arith.insert(cand_phi, HashSet::new());
+            }
             for &inst in &order {
                 let op = LLVMGetInstructionOpcode(inst);
                 if matches!(op, LLVMOpcode::LLVMFCmp | LLVMOpcode::LLVMSelect) {
@@ -1029,11 +1212,51 @@ pub(super) unsafe fn version_settled_loop(
                         }
                     }
                 }
+                // Propagate dataflow & arithmetic-coupling dependencies (ignoring
+                // control predicates on `fcmp` and `select` operand 0).
+                if op == LLVMOpcode::LLVMFCmp {
+                    val_data.insert(inst, HashSet::new());
+                    val_arith.insert(inst, HashSet::new());
+                } else {
+                    let start_oi = if op == LLVMOpcode::LLVMSelect { 1 } else { 0 };
+                    let is_arith = matches!(
+                        op,
+                        LLVMOpcode::LLVMFAdd
+                            | LLVMOpcode::LLVMFSub
+                            | LLVMOpcode::LLVMFMul
+                            | LLVMOpcode::LLVMFDiv
+                            | LLVMOpcode::LLVMFNeg
+                    ) || (op == LLVMOpcode::LLVMCall && {
+                        let name = fn_name(LLVMGetCalledValue(inst));
+                        name.starts_with("llvm.fma.")
+                            || name.starts_with("llvm.fmuladd.")
+                            || name.starts_with("llvm.fabs.")
+                    });
+                    let mut d = HashSet::new();
+                    let mut a = HashSet::new();
+                    for oi in start_oi..lim {
+                        let opnd = LLVMGetOperand(inst, oi);
+                        if let Some(od) = val_data.get(&opnd) {
+                            d.extend(od.iter().copied());
+                        }
+                        if let Some(oa) = val_arith.get(&opnd) {
+                            a.extend(oa.iter().copied());
+                        }
+                    }
+                    if is_arith {
+                        a.extend(d.iter().copied());
+                    }
+                    val_data.insert(inst, d);
+                    val_arith.insert(inst, a);
+                }
             }
             if let Some(&dep) = cand_idx.get(&phi_back[&phi]) {
                 if !adj[ci].contains(&dep) {
                     adj[ci].push(dep);
                 }
+            }
+            if let Some(a) = val_arith.get(&phi_back[&phi]) {
+                arith_deps[ci] = a.clone();
             }
         }
         // Compute reachability (small N <= 64) to find mutually-recursive candidate SCCs.
@@ -1053,7 +1276,14 @@ pub(super) unsafe fn version_settled_loop(
         let mut osc_remove = Vec::new();
         for i in 0..nc {
             let scc: Vec<usize> = (0..nc).filter(|&j| reach[i][j] && reach[j][i]).collect();
-            if scc.len() >= 2 && scc.iter().all(|&j| !has_nonlinear[j]) {
+            let is_coupled_osc = scc.len() >= 2
+                && (scc.iter().all(|&j| !has_nonlinear[j])
+                    || scc
+                        .iter()
+                        .any(|&u| scc.iter().any(|&v| v != u && arith_deps[u].contains(&v))));
+            if is_coupled_osc
+                || is_wrapping_or_linear_phasor(cand_list[i], phi_back[&cand_list[i]], lp)
+            {
                 osc_remove.push(cand_list[i]);
             }
         }
@@ -1177,16 +1407,10 @@ pub(super) unsafe fn version_settled_loop(
         step_map.insert(phi, phi_init[&phi]);
     }
     for &inst in &cone_order {
-        let cloned = LLVMInstructionClone(inst);
-        LLVMInsertIntoBuilder(gb, cloned);
+        let cloned = super::super::llvm_ir_utils::clone_speculative_inst_without_poison_flags(
+            gb, inst, &step_map,
+        );
         step_map.insert(inst, cloned);
-        let n_ops = LLVMGetNumOperands(cloned) as u32;
-        for oi in 0..n_ops {
-            let op = LLVMGetOperand(cloned, oi);
-            if let Some(&mapped) = step_map.get(&op) {
-                LLVMSetOperand(cloned, oi, mapped);
-            }
-        }
     }
 
     let i1_ty = LLVMInt1TypeInContext(context);
@@ -1349,4 +1573,340 @@ pub(super) unsafe fn version_settled_loop(
     };
     LLVMDisposeBuilder(gb);
     (true, pure_pointwise_header)
+}
+
+/// Returns `true` if `back` updates `phi` purely by a loop-invariant additive
+/// shift (optionally wrapped modulo a loop-invariant period via `fsub`/`fadd`,
+/// `frem`, `llvm.floor`, or `select` where both arms stay shifted).
+///
+/// Such single-variable floating-point wrapping/unbounded phasors (scalar or
+/// vector, e.g. `phase = (phase + inc) % P`, `if p >= P { p -= P }`) never
+/// converge to a fixed point while running and must not trigger settled-loop
+/// versioning. Genuine smoothers (exponential decay `x + (t - x) * k` or
+/// clamped linear ramps `select(x + s >= t, t, x + s)`) return `false`.
+unsafe fn is_wrapping_or_linear_phasor(
+    phi: LLVMValueRef,
+    back: LLVMValueRef,
+    lp: &SimpleLoop,
+) -> bool {
+    match_affine_wrap_expr(back, phi, lp, 0) == Some(true)
+}
+
+unsafe fn match_affine_wrap_expr(
+    val: LLVMValueRef,
+    phi: LLVMValueRef,
+    lp: &SimpleLoop,
+    depth: usize,
+) -> Option<bool> {
+    if depth > 16 {
+        return None;
+    }
+    if val == phi {
+        return Some(false);
+    }
+    let inst = LLVMIsAInstruction(val);
+    if inst.is_null() || !lp.block_set.contains(&LLVMGetInstructionParent(inst)) {
+        return None;
+    }
+    match LLVMGetInstructionOpcode(inst) {
+        LLVMOpcode::LLVMFAdd => {
+            let a = LLVMGetOperand(inst, 0);
+            let b = LLVMGetOperand(inst, 1);
+            if !is_defined_in_loop(b, &lp.block_set) {
+                match_affine_wrap_expr(a, phi, lp, depth + 1).map(|_| true)
+            } else if !is_defined_in_loop(a, &lp.block_set) {
+                match_affine_wrap_expr(b, phi, lp, depth + 1).map(|_| true)
+            } else {
+                None
+            }
+        }
+        LLVMOpcode::LLVMFSub => {
+            let a = LLVMGetOperand(inst, 0);
+            let b = LLVMGetOperand(inst, 1);
+            if !is_defined_in_loop(b, &lp.block_set) || is_floor_wrap_term(b, lp) {
+                match_affine_wrap_expr(a, phi, lp, depth + 1).map(|_| true)
+            } else {
+                None
+            }
+        }
+        LLVMOpcode::LLVMFRem => {
+            let a = LLVMGetOperand(inst, 0);
+            let b = LLVMGetOperand(inst, 1);
+            if !is_defined_in_loop(b, &lp.block_set) {
+                match_affine_wrap_expr(a, phi, lp, depth + 1).map(|_| true)
+            } else {
+                None
+            }
+        }
+        LLVMOpcode::LLVMSelect => {
+            let t = LLVMGetOperand(inst, 1);
+            let f = LLVMGetOperand(inst, 2);
+            if match_affine_wrap_expr(t, phi, lp, depth + 1) == Some(true)
+                && match_affine_wrap_expr(f, phi, lp, depth + 1) == Some(true)
+            {
+                Some(true)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns `true` if `lp` has a loop-invariant-assigned header PHI (`init != back`
+/// with loop-invariant `back`) that controls an internal conditional branch inside `lp`
+/// (e.g. a one-shot startup flag `if !started: ...; started = true` inside a large
+/// multi-block reverb loop like `bubble`). Peeling iteration 0 folds that branch to a
+/// constant without duplicating the loop body.
+pub(super) unsafe fn inv_phi_controls_loop_branch(lp: &SimpleLoop) -> bool {
+    if lp.blocks.len() < 2 {
+        return false;
+    }
+    let mut inv_phis: HashSet<LLVMValueRef> = HashSet::new();
+    for phi in header_phis(lp.header) {
+        let Some(init) = phi_incoming_for(phi, lp.preheader) else {
+            continue;
+        };
+        let Some(back) = phi_incoming_for(phi, lp.latch) else {
+            continue;
+        };
+        if init != back && !is_defined_in_loop(back, &lp.block_set) {
+            inv_phis.insert(phi);
+        }
+    }
+    if inv_phis.is_empty() {
+        return false;
+    }
+    for &bb in &lp.blocks {
+        let term = LLVMGetBasicBlockTerminator(bb);
+        if term.is_null()
+            || LLVMGetInstructionOpcode(term) != LLVMOpcode::LLVMBr
+            || LLVMGetNumSuccessors(term) != 2
+        {
+            continue;
+        }
+        let s0 = LLVMGetSuccessor(term, 0);
+        let s1 = LLVMGetSuccessor(term, 1);
+        if !lp.block_set.contains(&s0) || !lp.block_set.contains(&s1) {
+            continue;
+        }
+        let cond = LLVMGetOperand(term, 0);
+        if inv_phis.contains(&cond) {
+            return true;
+        }
+        let cinst = LLVMIsAInstruction(cond);
+        if !cinst.is_null()
+            && lp.block_set.contains(&LLVMGetInstructionParent(cinst))
+            && matches!(
+                LLVMGetInstructionOpcode(cinst),
+                LLVMOpcode::LLVMICmp | LLVMOpcode::LLVMFCmp | LLVMOpcode::LLVMXor
+            )
+            && (0..LLVMGetNumOperands(cinst) as u32)
+                .any(|oi| inv_phis.contains(&LLVMGetOperand(cinst, oi)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn block_has_expensive_bypass_call(bb: LLVMBasicBlockRef) -> bool {
+    let mut inst = LLVMGetFirstInstruction(bb);
+    while !inst.is_null() {
+        if LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMCall {
+            let name = fn_name(LLVMGetCalledValue(inst));
+            if matches!(
+                name.as_str(),
+                "tanhf"
+                    | "tanh"
+                    | "sinf"
+                    | "sin"
+                    | "cosf"
+                    | "cos"
+                    | "tanf"
+                    | "tan"
+                    | "expf"
+                    | "exp"
+                    | "exp2f"
+                    | "exp2"
+                    | "logf"
+                    | "log"
+                    | "log2f"
+                    | "log2"
+                    | "log10f"
+                    | "log10"
+                    | "powf"
+                    | "pow"
+                    | "atanf"
+                    | "atan"
+                    | "atan2f"
+                    | "atan2"
+            ) || name.starts_with("__onda_fast_")
+                || name.starts_with("__onda_exact_")
+                || name.starts_with("Sleef_")
+            {
+                return true;
+            }
+        }
+        inst = LLVMGetNextInstruction(inst);
+    }
+    false
+}
+
+/// Specializes a multi-block innermost loop whose internal branches are all
+/// loop-invariant diamonds guarding expensive math calls (e.g. `if sh != 0.0: tanh(...)`
+/// and `if !phase_settled: cos/sin(...)` in `autopan`). Emits ONE preheader guard
+/// checking that every invariant guard takes its bypass arm, cloning a single-block
+/// branchless fast path without triggering $2^k$ unswitch code bloat.
+pub(super) unsafe fn specialize_invariant_bypass_loop(
+    context: LLVMContextRef,
+    lp: &SimpleLoop,
+) -> Option<LLVMBasicBlockRef> {
+    if lp.blocks.len() < 2
+        || lp.blocks.len() > 16
+        || lp.exit_from != lp.latch
+        || loop_instruction_count(lp) > 240
+        || !can_wire_exit_edge(lp)
+    {
+        return None;
+    }
+    let pre_term = LLVMGetBasicBlockTerminator(lp.preheader);
+    if pre_term.is_null()
+        || LLVMGetInstructionOpcode(pre_term) != LLVMOpcode::LLVMBr
+        || LLVMGetNumSuccessors(pre_term) != 1
+    {
+        return None;
+    }
+
+    // For header-exiting loops (`lp.exit_from != lp.latch`, e.g. 2x-unrolled),
+    // only `lp.header` is guaranteed to execute on iteration 0 before exit.
+    let must_exec = if lp.exit_from == lp.latch {
+        unconditional_loop_blocks(lp)
+    } else {
+        HashSet::from([lp.header])
+    };
+    let mut desired_order: Vec<(LLVMValueRef, bool)> = Vec::new();
+    let mut desired_map: HashMap<LLVMValueRef, bool> = HashMap::new();
+    let mut skipped_arms: HashSet<LLVMBasicBlockRef> = HashSet::new();
+    for &bb in &lp.blocks {
+        let term = LLVMGetBasicBlockTerminator(bb);
+        if term.is_null() || LLVMGetInstructionOpcode(term) != LLVMOpcode::LLVMBr {
+            // Reject `switch` / non-branch terminators so conditionally-reachable
+            // diamonds cannot have conditionally-poison predicates hoisted.
+            return None;
+        }
+        if LLVMGetNumSuccessors(term) != 2 {
+            continue;
+        }
+        let t_bb = LLVMGetSuccessor(term, 0);
+        let f_bb = LLVMGetSuccessor(term, 1);
+        if !lp.block_set.contains(&t_bb) || !lp.block_set.contains(&f_bb) {
+            // Loop exit branch.
+            continue;
+        }
+        if t_bb == f_bb {
+            continue;
+        }
+        // Only hoist conditions from blocks guaranteed to execute unconditionally
+        // on every loop iteration; hoisting a conditionally-reachable `cond` into
+        // `unsw.guard` could branch on `poison`.
+        if !must_exec.contains(&bb) {
+            return None;
+        }
+        let cond = LLVMGetOperand(term, 0);
+        if is_defined_in_loop(cond, &lp.block_set) {
+            return None;
+        }
+        let is_single_arm_to = |arm: LLVMBasicBlockRef, merge: LLVMBasicBlockRef| -> bool {
+            let at = LLVMGetBasicBlockTerminator(arm);
+            !at.is_null()
+                && LLVMGetInstructionOpcode(at) == LLVMOpcode::LLVMBr
+                && LLVMGetNumSuccessors(at) == 1
+                && LLVMGetSuccessor(at, 0) == merge
+                && block_has_expensive_bypass_call(arm)
+        };
+        let want_true = if is_single_arm_to(t_bb, f_bb) {
+            skipped_arms.insert(t_bb);
+            false
+        } else if is_single_arm_to(f_bb, t_bb) {
+            skipped_arms.insert(f_bb);
+            true
+        } else {
+            return None;
+        };
+        if let Some(&prev) = desired_map.get(&cond) {
+            if prev != want_true {
+                return None;
+            }
+        } else {
+            desired_map.insert(cond, want_true);
+            desired_order.push((cond, want_true));
+        }
+    }
+    if desired_order.is_empty() || desired_order.len() > 4 || skipped_arms.is_empty() {
+        return None;
+    }
+
+    let phis = header_phis(lp.header);
+    let mut phi_init = HashMap::with_capacity(phis.len());
+    let mut phi_back = HashMap::with_capacity(phis.len());
+    for &p in &phis {
+        phi_init.insert(p, phi_incoming_for(p, lp.preheader)?);
+        phi_back.insert(p, phi_incoming_for(p, lp.latch)?);
+    }
+
+    let guard_bb = LLVMInsertBasicBlockInContext(context, lp.header, c"unsw.guard".as_ptr());
+    redirect_terminator_target(lp.preheader, lp.header, guard_bb);
+    let gb = LLVMCreateBuilderInContext(context);
+    LLVMPositionBuilderAtEnd(gb, guard_bb);
+    let i1_ty = LLVMInt1TypeInContext(context);
+    let mut all_cheap: Option<LLVMValueRef> = None;
+    let mut fixed_conds: HashMap<LLVMValueRef, LLVMValueRef> =
+        HashMap::with_capacity(desired_order.len());
+    for &(cond, want_true) in &desired_order {
+        let term = if want_true {
+            cond
+        } else {
+            LLVMBuildNot(gb, cond, c"unsw.not".as_ptr())
+        };
+        all_cheap = Some(match all_cheap {
+            None => term,
+            Some(acc) => LLVMBuildAnd(gb, acc, term, c"unsw.and".as_ptr()),
+        });
+        fixed_conds.insert(cond, LLVMConstInt(i1_ty, u64::from(want_true), 0));
+    }
+    let guard_cond = all_cheap?;
+    let empty_overrides = HashMap::new();
+    let new_header = clone_versioned_loop(
+        context,
+        lp,
+        guard_bb,
+        gb,
+        guard_cond,
+        "unsw",
+        &phis,
+        &phi_init,
+        &phi_back,
+        &fixed_conds,
+        &empty_overrides,
+    );
+    LLVMDisposeBuilder(gb);
+    Some(new_header)
+}
+
+unsafe fn is_floor_wrap_term(val: LLVMValueRef, lp: &SimpleLoop) -> bool {
+    let inst = LLVMIsAInstruction(val);
+    if inst.is_null() || !lp.block_set.contains(&LLVMGetInstructionParent(inst)) {
+        return false;
+    }
+    match LLVMGetInstructionOpcode(inst) {
+        LLVMOpcode::LLVMCall => fn_name(LLVMGetCalledValue(inst)).starts_with("llvm.floor."),
+        LLVMOpcode::LLVMFMul => {
+            let a = LLVMGetOperand(inst, 0);
+            let b = LLVMGetOperand(inst, 1);
+            (!is_defined_in_loop(b, &lp.block_set) && is_floor_wrap_term(a, lp))
+                || (!is_defined_in_loop(a, &lp.block_set) && is_floor_wrap_term(b, lp))
+        }
+        _ => false,
+    }
 }

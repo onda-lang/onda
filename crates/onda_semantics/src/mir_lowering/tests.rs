@@ -842,6 +842,7 @@ fn source_path_normalization_coalesces_files_and_remaps_nested_spans() {
                 }],
             },
             else_block: MirBlock::default(),
+            settled_fallback: false,
         },
         source: SourceSpan {
             file: Some(SourceFileId::new(0)),

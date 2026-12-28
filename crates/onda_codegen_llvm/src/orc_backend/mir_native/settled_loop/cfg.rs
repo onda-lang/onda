@@ -398,6 +398,26 @@ pub(in super::super) unsafe fn replace_phi_incoming_edge(
     fresh
 }
 
+/// Retarget every header PHI incoming edge from `old_preheader` to `new_preheader`
+/// after splitting a preheader guard (no-op when `new_preheader == old_preheader`).
+/// Call only after the pass has finished referencing the original PHI handles.
+pub(in super::super) unsafe fn retarget_header_phis(
+    context: LLVMContextRef,
+    header: LLVMBasicBlockRef,
+    old_preheader: LLVMBasicBlockRef,
+    new_preheader: LLVMBasicBlockRef,
+) {
+    if new_preheader == old_preheader {
+        return;
+    }
+    for orig_phi in header_phis(header) {
+        if let Some(init) = phi_incoming_for(orig_phi, old_preheader) {
+            let _ =
+                replace_phi_incoming_edge(context, orig_phi, old_preheader, init, new_preheader);
+        }
+    }
+}
+
 pub(in super::super) unsafe fn redirect_terminator_target(
     from_bb: LLVMBasicBlockRef,
     old_target: LLVMBasicBlockRef,

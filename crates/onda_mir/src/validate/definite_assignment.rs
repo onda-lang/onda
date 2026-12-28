@@ -40,6 +40,7 @@ impl Validator<'_> {
                     condition,
                     then_block,
                     else_block,
+                    ..
                 } => {
                     self.assignment_read_value(
                         function_id,

@@ -83,6 +83,7 @@ impl FunctionFacts {
                             condition,
                             then_block,
                             else_block,
+                            ..
                         } => {
                             if let Value::Local(c) = condition {
                                 fill_only_slices[c.index()] = false;

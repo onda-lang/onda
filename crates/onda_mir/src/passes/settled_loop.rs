@@ -35,6 +35,108 @@ enum StateVar {
     Local(LocalId),
 }
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Default)]
+enum ShiftForm {
+    #[default]
+    None,
+    /// Value is loop-invariant (depends on no loop-carried state variables).
+    Invariant,
+    /// Value is a known integer constant (a refinement of `Invariant`).
+    ConstInt(i128),
+    /// Value equals `var` directly without an invariant additive shift.
+    Identity(StateVar),
+    /// Value equals `var + delta` for a known nonzero integer constant `delta`.
+    ShiftedInt(StateVar, i128),
+    /// Value is strictly `var + loop_invariant_offset` (optionally wrapped by
+    /// subtracting/adding a loop-invariant period in all branches), characteristic
+    /// of wrapping or unbounded phasors rather than converging smoothers.
+    Shifted(StateVar),
+    /// Value was proven to have no fixed point across all control paths (e.g.
+    /// branched integer wrap counters `i += 1; if i >= N { i = 0 }`).
+    NoFixedPoint(StateVar),
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+struct IntCmp {
+    var: StateVar,
+    delta: i128,
+    op: CompareOp,
+    bound: i128,
+}
+
+fn flip_compare_op(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Equal => CompareOp::Equal,
+        CompareOp::NotEqual => CompareOp::NotEqual,
+        CompareOp::Less => CompareOp::Greater,
+        CompareOp::LessEqual => CompareOp::GreaterEqual,
+        CompareOp::Greater => CompareOp::Less,
+        CompareOp::GreaterEqual => CompareOp::LessEqual,
+    }
+}
+
+impl IntCmp {
+    fn eval_at(self, var_val: i128) -> bool {
+        let Some(lhs) = var_val.checked_add(self.delta) else {
+            return true;
+        };
+        match self.op {
+            CompareOp::Equal => lhs == self.bound,
+            CompareOp::NotEqual => lhs != self.bound,
+            CompareOp::Less => lhs < self.bound,
+            CompareOp::LessEqual => lhs <= self.bound,
+            CompareOp::Greater => lhs > self.bound,
+            CompareOp::GreaterEqual => lhs >= self.bound,
+        }
+    }
+}
+
+impl ShiftForm {
+    fn is_invariant(self) -> bool {
+        matches!(self, Self::Invariant | Self::ConstInt(_))
+    }
+
+    fn shifted_var(self) -> Option<StateVar> {
+        match self {
+            Self::Shifted(v) | Self::ShiftedInt(v, _) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn join_branch(self, other: Self, cond: Option<IntCmp>) -> Self {
+        if self == other {
+            return self;
+        }
+        if let (Some(v1), Some(v2)) = (self.shifted_var(), other.shifted_var()) {
+            if v1 == v2 {
+                return Self::Shifted(v1);
+            }
+        }
+        if let Some(cmp) = cond {
+            // `then` branch resets to `ConstInt(r)`, `else` branch advances by `d != 0`.
+            // If `cmp` is false at `var = r`, then `var = r` does not re-enter the reset
+            // branch, and the other branch never satisfies `var + d == var`, so no fixed
+            // point exists anywhere in the integer domain (wrap counter, not clamp).
+            if let (Self::ConstInt(r), Self::ShiftedInt(v, d)) = (self, other) {
+                if v == cmp.var && d != 0 && !cmp.eval_at(r) {
+                    return Self::NoFixedPoint(v);
+                }
+            }
+            // Symmetric case: `else` branch resets to `ConstInt(r)` (taken when `!cmp`),
+            // `then` branch advances by `d != 0`.
+            if let (Self::ShiftedInt(v, d), Self::ConstInt(r)) = (self, other) {
+                if v == cmp.var && d != 0 && cmp.eval_at(r) {
+                    return Self::NoFixedPoint(v);
+                }
+            }
+        }
+        if self.is_invariant() && other.is_invariant() {
+            return Self::Invariant;
+        }
+        Self::None
+    }
+}
+
 #[derive(Clone, Default)]
 struct DepInfo {
     valid: bool,
@@ -42,6 +144,16 @@ struct DepInfo {
     /// Subset of `deps` that flowed through a nonlinear op (`Compare`, `Min`,
     /// `Max`, `RangeClamp`, or `If` condition) along the path to this value.
     nonlinear_deps: HashSet<StateVar>,
+    /// Direct dataflow `StateVar` dependencies (excluding control conditions),
+    /// used to detect arithmetic coupling across SCC members.
+    data_deps: HashSet<StateVar>,
+    /// Subset of `data_deps` that participated in at least one arithmetic op.
+    arith_deps: HashSet<StateVar>,
+    shift: ShiftForm,
+    /// When this value is a direct comparison `(var + delta) <op> const`,
+    /// records the predicate so `If` joins can distinguish wrap-to-constant
+    /// counters (`i += 1; if i >= N { i = 0 }`) from clamping counters.
+    int_cmp: Option<IntCmp>,
 }
 
 impl DepInfo {
@@ -50,6 +162,22 @@ impl DepInfo {
             valid: true,
             deps: HashSet::new(),
             nonlinear_deps: HashSet::new(),
+            data_deps: HashSet::new(),
+            arith_deps: HashSet::new(),
+            shift: ShiftForm::Invariant,
+            int_cmp: None,
+        }
+    }
+
+    fn const_int(value: i128) -> Self {
+        Self {
+            valid: true,
+            deps: HashSet::new(),
+            nonlinear_deps: HashSet::new(),
+            data_deps: HashSet::new(),
+            arith_deps: HashSet::new(),
+            shift: ShiftForm::ConstInt(value),
+            int_cmp: None,
         }
     }
 
@@ -57,7 +185,7 @@ impl DepInfo {
         Self::default()
     }
 
-    fn merge(&mut self, other: &Self) {
+    fn merge_control(&mut self, other: &Self) {
         self.valid &= other.valid;
         if self.valid {
             self.deps.extend(other.deps.iter().copied());
@@ -66,12 +194,41 @@ impl DepInfo {
         } else {
             self.deps.clear();
             self.nonlinear_deps.clear();
+            self.data_deps.clear();
+            self.arith_deps.clear();
+            self.shift = ShiftForm::None;
+            self.int_cmp = None;
+        }
+    }
+
+    fn merge_data(&mut self, other: &Self, is_arith: bool) {
+        self.merge_control(other);
+        if self.valid {
+            self.data_deps.extend(other.data_deps.iter().copied());
+            self.arith_deps.extend(other.arith_deps.iter().copied());
+            if is_arith {
+                self.arith_deps.extend(self.data_deps.iter().copied());
+            }
+            self.int_cmp = None;
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.merge_branch(other, None);
+    }
+
+    fn merge_branch(&mut self, other: &Self, cond: Option<IntCmp>) {
+        let joined_shift = self.shift.join_branch(other.shift, cond);
+        self.merge_data(other, false);
+        if self.valid {
+            self.shift = joined_shift;
         }
     }
 
     fn mark_nonlinear(&mut self) {
         if self.valid {
             self.nonlinear_deps.extend(self.deps.iter().copied());
+            self.shift = ShiftForm::None;
         }
     }
 }
@@ -183,12 +340,15 @@ fn analyze_loop(
     let source = process.body.statements[loop_stmt_idx].source;
     let counted = crate::loops::guarded_loop(loop_body)?;
     let body_stmts = counted.body;
-    if body_stmts.is_empty() || body_stmts.len() > MAX_VERSIONED_LOOP_STATEMENTS {
+    if body_stmts.is_empty() || count_total_statements(body_stmts) > MAX_VERSIONED_LOOP_STATEMENTS {
         return None;
     }
 
-    // Reject loops with nested loops or non-local control flow inside the body.
-    if has_nested_loop_or_exit(body_stmts) {
+    // Reject non-local control flow (`Return`, or `Break`/`Continue` targeting the
+    // outer sample loop). Disjoint bounded nested loops (e.g. inner filter-bank
+    // `for` loops alongside outer parameter smoothers) are allowed: every state
+    // and local written inside a nested loop is invalidated as a smoother candidate.
+    if has_non_local_exit(body_stmts, false) {
         return None;
     }
 
@@ -312,6 +472,8 @@ fn analyze_loop(
         .map(|&v| {
             let mut info = DepInfo::invariant();
             info.deps.insert(v);
+            info.data_deps.insert(v);
+            info.shift = ShiftForm::Identity(v);
             (v, info)
         })
         .collect();
@@ -397,9 +559,22 @@ fn analyze_loop(
         // sawtooth phase `ph = (ph + inc) & mask`, or resettable sample counters
         // `if trig { t = 1 } else { t += 1 }`) cannot converge to a fixed point.
         if let Some(&(_, scalar)) = candidate_types.get(&v) {
+            let info = &state_deps[&v];
             if matches!(scalar, ScalarType::I32 | ScalarType::I64) {
-                let info = &state_deps[&v];
-                if info.deps.contains(&v) && !info.nonlinear_deps.contains(&v) {
+                if (info.deps.contains(&v) && !info.nonlinear_deps.contains(&v))
+                    || info.shift == ShiftForm::Shifted(v)
+                    || matches!(info.shift, ShiftForm::ShiftedInt(sv, d) if sv == v && d != 0)
+                    || info.shift == ShiftForm::NoFixedPoint(v)
+                {
+                    to_remove.insert(v);
+                }
+            } else if matches!(scalar, ScalarType::F32 | ScalarType::F64) {
+                // Single-variable floating-point wrapping phasors
+                // (`phase = phase + inc; if phase > P { phase -= P }`) advance
+                // by a loop-invariant shift across all wrap paths and never
+                // converge to a fixed point while running. Excluding them
+                // avoids dead versioning guards and spurious `atan2` checks.
+                if info.shift == ShiftForm::Shifted(v) && info.nonlinear_deps.contains(&v) {
                     to_remove.insert(v);
                 }
             }
@@ -407,12 +582,22 @@ fn analyze_loop(
     }
     for i in 0..nc {
         let scc: Vec<usize> = (0..nc).filter(|&j| reach[i][j] && reach[j][i]).collect();
-        if scc.len() >= 2
-            && scc
+        if scc.len() >= 2 {
+            let all_linear = scc
                 .iter()
-                .all(|&j| state_deps[&cand_list[j]].nonlinear_deps.is_empty())
-        {
-            to_remove.insert(cand_list[i]);
+                .all(|&j| state_deps[&cand_list[j]].nonlinear_deps.is_empty());
+            // Exclude coupled oscillators (both linear `(oscS, oscC)` and
+            // nonlinear bouncing/triangle LFOs `(lfo, dir)` where `dir` feeds
+            // `lfo` arithmetically and `lfo`'s bounds flip `dir`), while
+            // preserving piecewise-constant mode/crossfade delay controllers
+            // whose cross-variable coupling is solely through conditions/copies.
+            let has_cross_arith = scc.iter().any(|&u| {
+                let arith = &state_deps[&cand_list[u]].arith_deps;
+                scc.iter().any(|&v| v != u && arith.contains(&cand_list[v]))
+            });
+            if all_linear || has_cross_arith {
+                to_remove.insert(cand_list[i]);
+            }
         }
     }
     if !to_remove.is_empty() {
@@ -802,6 +987,7 @@ fn stmt_is_hoistable_after_settling(
             condition,
             then_block,
             else_block,
+            ..
         } => {
             if !value_is_invariant(*condition, inv_locals) {
                 return false;
@@ -1174,6 +1360,7 @@ fn apply_plan(
                                     kind: StatementKind::Break,
                                 }],
                             },
+                            settled_fallback: false,
                         },
                     },
                 ],
@@ -1211,6 +1398,7 @@ fn apply_plan(
             else_block: Block {
                 statements: else_stmts,
             },
+            settled_fallback: true,
         },
     };
 
@@ -1285,6 +1473,7 @@ fn emit_guard_cone_stmt(
             condition,
             then_block,
             else_block,
+            ..
         } => {
             let mapped_cond = remap_guard_value(*condition, candidates, next_locals, temp_map);
             let mut then_out = Vec::new();
@@ -1305,6 +1494,7 @@ fn emit_guard_cone_stmt(
                     else_block: Block {
                         statements: else_out,
                     },
+                    settled_fallback: false,
                 },
             });
         }
@@ -1332,6 +1522,7 @@ fn emit_guard_and(
                 }],
             },
             else_block: Block::default(),
+            settled_fallback: false,
         },
     });
 }
@@ -1502,6 +1693,7 @@ fn rewrite_settled_stmt(
             condition,
             then_block,
             else_block,
+            settled_fallback,
         } => {
             let then_stmts: Vec<Statement> = then_block
                 .statements
@@ -1545,6 +1737,32 @@ fn rewrite_settled_stmt(
                     },
                     else_block: Block {
                         statements: else_stmts,
+                    },
+                    settled_fallback: *settled_fallback,
+                },
+            })
+        }
+        StatementKind::Loop { body } => {
+            let loop_stmts: Vec<Statement> = body
+                .statements
+                .iter()
+                .filter_map(|s| {
+                    rewrite_settled_stmt(
+                        s,
+                        top_idx,
+                        candidates,
+                        first_write_stmt,
+                        cur_locals,
+                        next_locals,
+                        local_map,
+                    )
+                })
+                .collect();
+            Some(Statement {
+                source,
+                kind: StatementKind::Loop {
+                    body: Block {
+                        statements: loop_stmts,
                     },
                 },
             })
@@ -1924,19 +2142,39 @@ fn map_call_arg(
 
 // ---------- Analysis helpers ----------
 
-fn has_nested_loop_or_exit(statements: &[Statement]) -> bool {
+fn count_total_statements(statements: &[Statement]) -> usize {
+    let mut total = statements.len();
+    for stmt in statements {
+        match &stmt.kind {
+            StatementKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                total += count_total_statements(&then_block.statements);
+                total += count_total_statements(&else_block.statements);
+            }
+            StatementKind::Loop { body } => {
+                total += count_total_statements(&body.statements);
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn has_non_local_exit(statements: &[Statement], in_nested_loop: bool) -> bool {
     statements.iter().any(|stmt| match &stmt.kind {
-        StatementKind::Loop { .. }
-        | StatementKind::Break
-        | StatementKind::Continue
-        | StatementKind::Return { .. } => true,
+        StatementKind::Return { .. } => true,
+        StatementKind::Break | StatementKind::Continue => !in_nested_loop,
+        StatementKind::Loop { body } => has_non_local_exit(&body.statements, true),
         StatementKind::If {
             then_block,
             else_block,
             ..
         } => {
-            has_nested_loop_or_exit(&then_block.statements)
-                || has_nested_loop_or_exit(&else_block.statements)
+            has_non_local_exit(&then_block.statements, in_nested_loop)
+                || has_non_local_exit(&else_block.statements, in_nested_loop)
         }
         _ => false,
     })
@@ -2267,6 +2505,23 @@ fn scan_loop_read_write(
                     }
                 }
             }
+            StatementKind::Loop { body } => {
+                // Writes inside a nested loop are not guaranteed definite after
+                // the loop (it may execute zero times), but every read before a
+                // definite pre-loop write is conservatively loop-carried.
+                let mut loop_def = definite_written.clone();
+                scan_loop_read_write(
+                    program,
+                    effects,
+                    &body.statements,
+                    written_states,
+                    written_locals,
+                    read_before_def,
+                    &mut loop_def,
+                    opaque_writes_state,
+                    has_indirect_writes,
+                );
+            }
             _ => {}
         }
     }
@@ -2297,7 +2552,7 @@ fn eval_stmt_cone_deps(
                 state_deps,
                 local_deps,
             );
-            dep.merge(cond_dep);
+            dep.merge_control(cond_dep);
             match destination.base {
                 PlaceBase::State(s) if candidates.contains(&StateVar::State(s)) => {
                     let var = StateVar::State(s);
@@ -2333,10 +2588,16 @@ fn eval_stmt_cone_deps(
             condition,
             then_block,
             else_block,
+            ..
         } => {
             let mut branch_cond = eval_value_dep(*condition, local_deps);
+            let branch_int_cmp = if cond_dep.deps.is_empty() {
+                branch_cond.int_cmp
+            } else {
+                None
+            };
             branch_cond.mark_nonlinear();
-            branch_cond.merge(cond_dep);
+            branch_cond.merge_control(cond_dep);
 
             let orig_state_deps = state_deps.clone();
             let orig_local_deps = local_deps.clone();
@@ -2377,7 +2638,7 @@ fn eval_stmt_cone_deps(
             for (&v, then_info) in &then_state {
                 let else_info = &else_state[&v];
                 let mut joined = then_info.clone();
-                joined.merge(else_info);
+                joined.merge_branch(else_info, branch_int_cmp);
                 if !joined.valid {
                     invalid_vars.insert(v);
                 }
@@ -2386,7 +2647,7 @@ fn eval_stmt_cone_deps(
             for (&l, then_info) in &then_local {
                 let else_info = else_local.get(&l).cloned().unwrap_or_else(DepInfo::invalid);
                 let mut joined = then_info.clone();
-                joined.merge(&else_info);
+                joined.merge_branch(&else_info, branch_int_cmp);
                 local_deps.insert(l, joined);
             }
         }
@@ -2426,6 +2687,56 @@ fn eval_stmt_cone_deps(
                 }
             }
         }
+        StatementKind::Loop { body } => {
+            // Conservatively invalidate every candidate state/local written
+            // inside a nested loop so inner loops never enter the smoother cone.
+            let mut ws = HashSet::new();
+            let mut wl = HashSet::new();
+            let mut dummy_rbd = HashSet::new();
+            let mut dummy_def = HashSet::new();
+            let mut inner_opaque = false;
+            let mut inner_indirect = false;
+            scan_loop_read_write(
+                program,
+                effects,
+                &body.statements,
+                &mut ws,
+                &mut wl,
+                &mut dummy_rbd,
+                &mut dummy_def,
+                &mut inner_opaque,
+                &mut inner_indirect,
+            );
+            if inner_opaque {
+                for &v in candidates {
+                    if matches!(v, StateVar::State(_)) {
+                        invalid_vars.insert(v);
+                        state_deps.insert(v, DepInfo::invalid());
+                    }
+                }
+            } else {
+                for s in ws {
+                    let var = StateVar::State(s);
+                    if candidates.contains(&var) {
+                        invalid_vars.insert(var);
+                        state_deps.insert(var, DepInfo::invalid());
+                    }
+                }
+            }
+            for l in wl {
+                local_deps.insert(l, DepInfo::invalid());
+                let var = StateVar::Local(l);
+                if candidates.contains(&var) {
+                    invalid_vars.insert(var);
+                    state_deps.insert(var, DepInfo::invalid());
+                }
+            }
+            if inner_indirect {
+                for &l in escaped_locals {
+                    local_deps.insert(l, DepInfo::invalid());
+                }
+            }
+        }
         StatementKind::SliceStore { .. }
         | StatementKind::SliceFill { .. }
         | StatementKind::SliceCopy { .. }
@@ -2440,6 +2751,8 @@ fn eval_stmt_cone_deps(
 
 fn eval_value_dep(value: Value, local_deps: &HashMap<LocalId, DepInfo>) -> DepInfo {
     match value {
+        Value::Constant(ScalarValue::I32(v)) => DepInfo::const_int(i128::from(v)),
+        Value::Constant(ScalarValue::I64(v)) => DepInfo::const_int(i128::from(v)),
         Value::Constant(_) => DepInfo::invariant(),
         Value::Local(l) => local_deps.get(&l).cloned().unwrap_or_else(DepInfo::invalid),
     }
@@ -2473,7 +2786,17 @@ fn eval_rvalue_cone_dep(
             PlaceBase::Param(_) | PlaceBase::Parameter(_) => DepInfo::invariant(),
             PlaceBase::EventParam(_) => DepInfo::invalid(),
         },
-        Rvalue::Unary { operand, .. } => eval_value_dep(*operand, local_deps),
+        Rvalue::Unary { operand, .. } => {
+            let mut dep = eval_value_dep(*operand, local_deps);
+            if dep.valid {
+                dep.arith_deps.extend(dep.data_deps.iter().copied());
+            }
+            if !dep.shift.is_invariant() {
+                dep.shift = ShiftForm::None;
+            }
+            dep.int_cmp = None;
+            dep
+        }
         Rvalue::Binary { op, lhs, rhs } => {
             let scalar = value_scalar_type(program, process, *lhs);
             let allowed = match scalar {
@@ -2497,17 +2820,135 @@ fn eval_rvalue_cone_dep(
             if !allowed {
                 return DepInfo::invalid();
             }
-            let mut dep = eval_value_dep(*lhs, local_deps);
-            dep.merge(&eval_value_dep(*rhs, local_deps));
+            let lhs_dep = eval_value_dep(*lhs, local_deps);
+            let rhs_dep = eval_value_dep(*rhs, local_deps);
+            let shift = match op {
+                BinaryOp::Add => match (lhs_dep.shift, rhs_dep.shift) {
+                    (ShiftForm::ConstInt(a), ShiftForm::ConstInt(b)) => a
+                        .checked_add(b)
+                        .map_or(ShiftForm::Invariant, ShiftForm::ConstInt),
+                    (a, b) if a.is_invariant() && b.is_invariant() => ShiftForm::Invariant,
+                    (ShiftForm::Identity(v), ShiftForm::ConstInt(k))
+                    | (ShiftForm::ConstInt(k), ShiftForm::Identity(v)) => {
+                        if k == 0 {
+                            ShiftForm::Identity(v)
+                        } else {
+                            ShiftForm::ShiftedInt(v, k)
+                        }
+                    }
+                    (ShiftForm::ShiftedInt(v, d), ShiftForm::ConstInt(k))
+                    | (ShiftForm::ConstInt(k), ShiftForm::ShiftedInt(v, d)) => {
+                        match d.checked_add(k) {
+                            Some(0) => ShiftForm::Identity(v),
+                            Some(sum) => ShiftForm::ShiftedInt(v, sum),
+                            None => ShiftForm::None,
+                        }
+                    }
+                    (
+                        ShiftForm::Identity(v)
+                        | ShiftForm::Shifted(v)
+                        | ShiftForm::ShiftedInt(v, _),
+                        b,
+                    ) if b.is_invariant() => ShiftForm::Shifted(v),
+                    (
+                        a,
+                        ShiftForm::Identity(v)
+                        | ShiftForm::Shifted(v)
+                        | ShiftForm::ShiftedInt(v, _),
+                    ) if a.is_invariant() => ShiftForm::Shifted(v),
+                    _ => ShiftForm::None,
+                },
+                BinaryOp::Subtract => match (lhs_dep.shift, rhs_dep.shift) {
+                    (ShiftForm::ConstInt(a), ShiftForm::ConstInt(b)) => a
+                        .checked_sub(b)
+                        .map_or(ShiftForm::Invariant, ShiftForm::ConstInt),
+                    (a, b) if a.is_invariant() && b.is_invariant() => ShiftForm::Invariant,
+                    (ShiftForm::Identity(v), ShiftForm::ConstInt(k)) => {
+                        if k == 0 {
+                            ShiftForm::Identity(v)
+                        } else {
+                            k.checked_neg()
+                                .map_or(ShiftForm::None, |nk| ShiftForm::ShiftedInt(v, nk))
+                        }
+                    }
+                    (ShiftForm::ShiftedInt(v, d), ShiftForm::ConstInt(k)) => {
+                        match d.checked_sub(k) {
+                            Some(0) => ShiftForm::Identity(v),
+                            Some(diff) => ShiftForm::ShiftedInt(v, diff),
+                            None => ShiftForm::None,
+                        }
+                    }
+                    (
+                        ShiftForm::Identity(v)
+                        | ShiftForm::Shifted(v)
+                        | ShiftForm::ShiftedInt(v, _),
+                        b,
+                    ) if b.is_invariant() => ShiftForm::Shifted(v),
+                    _ => ShiftForm::None,
+                },
+                _ => {
+                    if lhs_dep.shift.is_invariant() && rhs_dep.shift.is_invariant() {
+                        ShiftForm::Invariant
+                    } else {
+                        ShiftForm::None
+                    }
+                }
+            };
+            let mut dep = lhs_dep;
+            dep.merge_data(&rhs_dep, true);
+            if dep.valid {
+                dep.shift = shift;
+            }
             dep
         }
-        Rvalue::Compare { lhs, rhs, .. } => {
-            let mut dep = eval_value_dep(*lhs, local_deps);
-            dep.merge(&eval_value_dep(*rhs, local_deps));
+        Rvalue::Compare { op, lhs, rhs } => {
+            let lhs_dep = eval_value_dep(*lhs, local_deps);
+            let rhs_dep = eval_value_dep(*rhs, local_deps);
+            let int_cmp = match (lhs_dep.shift, rhs_dep.shift) {
+                (ShiftForm::Identity(var), ShiftForm::ConstInt(bound)) => Some(IntCmp {
+                    var,
+                    delta: 0,
+                    op: *op,
+                    bound,
+                }),
+                (ShiftForm::ShiftedInt(var, delta), ShiftForm::ConstInt(bound)) => Some(IntCmp {
+                    var,
+                    delta,
+                    op: *op,
+                    bound,
+                }),
+                (ShiftForm::ConstInt(bound), ShiftForm::Identity(var)) => Some(IntCmp {
+                    var,
+                    delta: 0,
+                    op: flip_compare_op(*op),
+                    bound,
+                }),
+                (ShiftForm::ConstInt(bound), ShiftForm::ShiftedInt(var, delta)) => Some(IntCmp {
+                    var,
+                    delta,
+                    op: flip_compare_op(*op),
+                    bound,
+                }),
+                _ => None,
+            };
+            let mut dep = lhs_dep;
+            dep.merge(&rhs_dep);
+            dep.data_deps.clear();
+            dep.arith_deps.clear();
             dep.mark_nonlinear();
+            if dep.valid {
+                dep.int_cmp = int_cmp;
+            }
             dep
         }
-        Rvalue::Cast { value, .. } => eval_value_dep(*value, local_deps),
+        Rvalue::Cast { value, .. } => {
+            let mut dep = eval_value_dep(*value, local_deps);
+            if !dep.shift.is_invariant() {
+                dep.shift = ShiftForm::None;
+            }
+            dep.int_cmp = None;
+            dep
+        }
         Rvalue::Intrinsic { intrinsic, args } => {
             let allowed = matches!(
                 intrinsic,
@@ -2521,9 +2962,19 @@ fn eval_rvalue_cone_dep(
             if !allowed {
                 return DepInfo::invalid();
             }
+            let is_arith = matches!(intrinsic, Intrinsic::Abs | Intrinsic::Fma | Intrinsic::Sqrt);
             let mut dep = DepInfo::invariant();
             for &arg in args {
-                dep.merge(&eval_value_dep(arg, local_deps));
+                let arg_dep = eval_value_dep(arg, local_deps);
+                let both_inv = dep.shift.is_invariant() && arg_dep.shift.is_invariant();
+                dep.merge_data(&arg_dep, is_arith);
+                if dep.valid {
+                    dep.shift = if both_inv {
+                        ShiftForm::Invariant
+                    } else {
+                        ShiftForm::None
+                    };
+                }
             }
             if matches!(
                 intrinsic,
@@ -2703,6 +3154,7 @@ fn stmt_is_pure_cone_only(
             condition,
             then_block,
             else_block,
+            ..
         } => {
             if !value_is_cone_definite(*condition, cone_definite_locals) {
                 return false;
@@ -2826,11 +3278,13 @@ fn emit_guard_same_zero_sign(
                                 statements: check_stmts,
                             },
                             else_block: Block::default(),
+                            settled_fallback: false,
                         },
                     },
                 ],
             },
             else_block: Block::default(),
+            settled_fallback: false,
         },
     });
 }
@@ -2866,6 +3320,11 @@ fn collect_stmt_state_var_writes(
                 collect_stmt_state_var_writes(s, candidates, out);
             }
             for s in &else_block.statements {
+                collect_stmt_state_var_writes(s, candidates, out);
+            }
+        }
+        StatementKind::Loop { body } => {
+            for s in &body.statements {
                 collect_stmt_state_var_writes(s, candidates, out);
             }
         }
@@ -2960,24 +3419,43 @@ fn collect_non_candidate_local_writes(
                 );
             }
         }
+        StatementKind::Loop { body } => {
+            for s in &body.statements {
+                collect_non_candidate_local_writes(
+                    program,
+                    effects,
+                    s,
+                    candidates,
+                    escaped_locals,
+                    out,
+                );
+            }
+        }
         _ => {}
     }
 }
 
 fn collect_stmt_all_local_reads(stmt: &Statement, out: &mut HashSet<LocalId>) {
     crate::local_references::collect_direct_local_reads(stmt, out);
-    if let StatementKind::If {
-        then_block,
-        else_block,
-        ..
-    } = &stmt.kind
-    {
-        for s in &then_block.statements {
-            collect_stmt_all_local_reads(s, out);
+    match &stmt.kind {
+        StatementKind::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            for s in &then_block.statements {
+                collect_stmt_all_local_reads(s, out);
+            }
+            for s in &else_block.statements {
+                collect_stmt_all_local_reads(s, out);
+            }
         }
-        for s in &else_block.statements {
-            collect_stmt_all_local_reads(s, out);
+        StatementKind::Loop { body } => {
+            for s in &body.statements {
+                collect_stmt_all_local_reads(s, out);
+            }
         }
+        _ => {}
     }
 }
 
@@ -3039,6 +3517,11 @@ fn collect_stmt_state_reads(
                 collect_stmt_state_reads(effects, s, candidates, out);
             }
         }
+        StatementKind::Loop { body } => {
+            for s in &body.statements {
+                collect_stmt_state_reads(effects, s, candidates, out);
+            }
+        }
         _ => {}
     }
 }
@@ -3072,6 +3555,10 @@ fn stmt_writes_non_candidate_state(stmt: &Statement, candidates: &HashSet<StateV
                     .iter()
                     .any(|s| stmt_writes_non_candidate_state(s, candidates))
         }
+        StatementKind::Loop { body } => body
+            .statements
+            .iter()
+            .any(|s| stmt_writes_non_candidate_state(s, candidates)),
         _ => false,
     }
 }
@@ -3096,6 +3583,10 @@ fn stmt_defines_any_local(stmt: &Statement, set: &HashSet<LocalId>) -> bool {
                     .iter()
                     .any(|s| stmt_defines_any_local(s, set))
         }
+        StatementKind::Loop { body } => body
+            .statements
+            .iter()
+            .any(|s| stmt_defines_any_local(s, set)),
         _ => false,
     }
 }
@@ -3183,3 +3674,5 @@ fn alloc_local(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wrap_counter_tests;

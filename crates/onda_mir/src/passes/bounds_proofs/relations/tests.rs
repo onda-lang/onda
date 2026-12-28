@@ -30,6 +30,7 @@ fn branch(condition: u32, yes: Vec<Statement>, no: Vec<Statement>) -> Statement 
         condition: value(condition),
         then_block: Block { statements: yes },
         else_block: Block { statements: no },
+        settled_fallback: false,
     })
 }
 fn read(slice: u32, index: u32) -> Statement {

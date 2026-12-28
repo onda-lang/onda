@@ -154,6 +154,7 @@ impl StateAliasScopes {
         context: LLVMContextRef,
         program: &onda_mir::OptimizedProgram,
         host_scopes: &HostAliasScopes,
+        target_tuning: target_tuning::TargetTuning,
     ) -> Self {
         let origins = accessed_origins(program);
         let plan = scopes::Plan::new(&origins);
@@ -250,6 +251,15 @@ impl StateAliasScopes {
             *slot_tag = make_tbaa_tag(node);
         }
 
+        let region_state_tag = make_tbaa_tag(host_scopes.tbaa_state_node);
+        // Per-slot TBAA survives inlining verbatim, which is a clear win for
+        // compact processors whose state fits in registers. On large processors
+        // (> 24 state slots), per-slot TBAA causes LLVM's LICM to promote 30–140
+        // scalars into loop-carried PHIs (causing 3x–7x stack spills on x86-64)
+        // and tips LoopVectorize into masked-gather vectorization on branchy
+        // voice banks. Keep region-level `onda.state` TBAA so state stays
+        // separated from host audio/buffer I/O without over-promoting slots.
+        let use_per_slot_tbaa = state_count <= target_tuning.per_slot_tbaa_limit();
         let lists = origins
             .into_iter()
             .zip(plan.lists)
@@ -260,13 +270,17 @@ impl StateAliasScopes {
                 // `onda.state` host region, so host audio and external-buffer
                 // accesses never clobber state loads or block state promotion.
                 let (alias, noalias, tbaa) = if origins.only_states {
-                    let tbaa = match origins.states.as_slice() {
-                        [only] => slot_tags[only.index()],
-                        [first, ..] => {
-                            let root = uf_find(&mut parent, first.index());
-                            component_tags.get(&root).copied().unwrap_or(null_mut())
+                    let tbaa = if use_per_slot_tbaa {
+                        match origins.states.as_slice() {
+                            [only] => slot_tags[only.index()],
+                            [first, ..] => {
+                                let root = uf_find(&mut parent, first.index());
+                                component_tags.get(&root).copied().unwrap_or(null_mut())
+                            }
+                            [] => null_mut(),
                         }
-                        [] => null_mut(),
+                    } else {
+                        region_state_tag
                     };
                     (
                         make_list(&lists.alias, &state_host_alias),

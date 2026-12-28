@@ -103,6 +103,7 @@ pub(crate) fn guarded_loop(block: &Block) -> Option<CountedLoop<'_>> {
         condition: Value::Local(test),
         then_block,
         else_block,
+        ..
     } = &statements.get(1)?.kind
     else {
         return None;
@@ -175,6 +176,7 @@ pub(crate) fn nonempty_loop(block: &Block) -> Option<CountedLoop<'_>> {
         condition: Value::Local(test),
         then_block,
         else_block,
+        ..
     } = &statements[tail + 1].kind
     else {
         return None;

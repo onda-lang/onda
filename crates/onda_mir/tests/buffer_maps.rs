@@ -408,6 +408,7 @@ fn branch_joined_scalar_descriptors_have_precise_effects_and_cannot_be_snapshott
             condition: Value::Local(LocalId::new(1)),
             then_block: capture(0),
             else_block: capture(2),
+            settled_fallback: false,
         }),
         statement(StatementKind::BufferParamStore {
             parameter: BufferParamRef::Local(LocalId::new(0)),

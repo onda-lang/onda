@@ -383,6 +383,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: end_before_start,
                 then_block: empty,
                 else_block: MirBlock::default(),
+                settled_fallback: false,
             },
             location,
         );
@@ -788,6 +789,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: negative,
                 then_block: adjust_negative,
                 else_block: MirBlock::default(),
+                settled_fallback: false,
             },
             location.clone(),
         );
@@ -812,6 +814,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: below_zero,
                 then_block: clamp_low,
                 else_block: MirBlock::default(),
+                settled_fallback: false,
             },
             location.clone(),
         );
@@ -831,6 +834,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: above_length,
                 then_block: clamp_high,
                 else_block: MirBlock::default(),
+                settled_fallback: false,
             },
             location,
         );
@@ -1429,6 +1433,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: condition.value,
                 then_block,
                 else_block,
+                settled_fallback: false,
             },
             location,
         );

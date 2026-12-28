@@ -1507,6 +1507,7 @@ impl FunctionLowerer<'_> {
                 condition,
                 then_block,
                 else_block,
+                settled_fallback: false,
             },
             location,
         );

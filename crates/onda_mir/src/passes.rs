@@ -466,6 +466,7 @@ fn guard_preinitialized_zero_stores(
                     else_block: Block {
                         statements: vec![statement],
                     },
+                    settled_fallback: false,
                 },
                 source,
             });
@@ -1189,6 +1190,7 @@ fn propagate_statement_values(
             condition,
             then_block,
             else_block,
+            ..
         } => {
             propagate_value(condition, facts, stats);
             let constant_condition = match condition {
@@ -1589,6 +1591,7 @@ fn canonicalize_block(block: &mut Block, stats: &mut PassStats) {
                 condition,
                 then_block,
                 else_block,
+                ..
             } => {
                 canonicalize_block(then_block, stats);
                 canonicalize_block(else_block, stats);
@@ -2194,6 +2197,7 @@ mod tests {
                             Rvalue::Use(Value::Constant(ScalarValue::I32(7))),
                         )],
                     },
+                    settled_fallback: false,
                 },
                 source: SourceSpan::UNKNOWN,
             },
@@ -2484,6 +2488,7 @@ mod tests {
                         statements: vec![assign_index(99)],
                     },
                     else_block: Block::default(),
+                    settled_fallback: false,
                 },
                 source: SourceSpan::UNKNOWN,
             },
@@ -2583,6 +2588,7 @@ mod tests {
                     else_block: Block {
                         statements: vec![assign_result(5.0)],
                     },
+                    settled_fallback: false,
                 },
                 source: SourceSpan::UNKNOWN,
             },
@@ -2935,6 +2941,7 @@ mod tests {
                     }],
                 },
                 else_block: Block::default(),
+                settled_fallback: false,
             },
             source: SourceSpan::UNKNOWN,
         });
@@ -3484,6 +3491,7 @@ mod tests {
                                             },
                                         }],
                                     },
+                                    settled_fallback: false,
                                 },
                             },
                         ],

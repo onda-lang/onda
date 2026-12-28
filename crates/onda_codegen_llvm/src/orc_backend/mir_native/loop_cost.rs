@@ -20,10 +20,20 @@ impl FunctionEmitter<'_, '_> {
             Value::Constant(ScalarValue::I32(limit)) => Some(i64::from(limit)),
             _ => None,
         };
-        if !maximum.is_some_and(|maximum| (1..=7).contains(&maximum))
-            || !self.loops.nonnegative_induction(counted.index)
-            || !cheap_memory_body(self.module.program, self.function, counted.body)
-        {
+        let short_copy = maximum.is_some_and(|maximum| (1..=7).contains(&maximum))
+            && self.loops.nonnegative_induction(counted.index)
+            && cheap_memory_body(self.module.program, self.function, counted.body);
+        // On AVX2 hosts, LLVM 21 also underestimates `masked.gather` +
+        // `masked.load/store` cost on tiny (<= 8) voice/partial inner loops
+        // containing conditional state-machine writes (e.g. `DecayEnv`). Keep
+        // them scalar while leaving SLP and wider voice banks unaffected.
+        let short_branchy_voice = !self.loop_stack.is_empty()
+            && matches!(self.function.kind, FunctionKind::Process)
+            && maximum.is_some_and(|maximum| (2..=8).contains(&maximum))
+            && self.loops.nonnegative_induction(counted.index)
+            && !contains_nested_loop(counted.body)
+            && contains_branchy_state_writes(self.module.program, counted.body, 0);
+        if !short_copy && !short_branchy_voice {
             return;
         }
         let context = self.module.context;
@@ -102,7 +112,7 @@ impl FunctionEmitter<'_, '_> {
         if limit < min_limit
             || !self.loops.nonnegative_induction(counted.index)
             || contains_nested_loop(counted.body)
-            || !contains_transcendental_math(counted.body)
+            || !contains_runtime_transcendental_math(counted.body, counted.index)
         {
             return;
         }
@@ -118,10 +128,10 @@ impl FunctionEmitter<'_, '_> {
     }
 
     /// Temporarily defer unrolling of the outer stateful `onda_process` sample
-    /// loop during Stage 1 canonicalization so `settled_loop` and
-    /// `loop_distribute` always observe a clean step-1 induction variable while
-    /// small inner loops (`for i in 0..4/8/16`) still full-unroll. Cleared
-    /// before Stage 3 (`default<O3>`).
+    /// loop during Stage 1 simplification (`thinlto-pre-link<O*>`) so
+    /// `settled_loop`, `delay_decouple`, and `loop_distribute` observe a clean
+    /// step-1 induction variable even for tiny block sizes while small inner
+    /// loops still full-unroll. Cleared before Stage 3 (`default<O*>`).
     pub(super) unsafe fn mark_outer_sample_defer_unroll(&self, branch: LLVMValueRef) {
         if !self.loop_stack.is_empty()
             || self.parallel_loop.is_some()
@@ -217,8 +227,69 @@ pub(super) unsafe fn add_loop_metadata_tag(context: LLVMContextRef, term: LLVMVa
     LLVMSetMetadata(term, kind, LLVMMetadataAsValue(context, node));
 }
 
-/// Remove temporary `onda.defer_unroll` loop metadata from `onda_process*`
-/// terminators before final `default<O3>` optimization (or for non-O2/O3 builds).
+/// Attach `llvm.loop.vectorize.enable = true`, `llvm.loop.vectorize.width = width`,
+/// and `llvm.loop.interleave.count = 1` to `term`, preserving unrelated loop properties.
+pub(super) unsafe fn set_loop_vectorize_width(
+    context: LLVMContextRef,
+    term: LLVMValueRef,
+    width: u32,
+) {
+    if term.is_null() {
+        return;
+    }
+    let kind = LLVMGetMDKindIDInContext(context, c"llvm.loop".as_ptr(), 9);
+    let existing = LLVMGetMetadata(term, kind);
+    let mut props = if !existing.is_null() {
+        filter_loop_md_properties(existing, |name| {
+            !matches!(
+                name,
+                "llvm.loop.vectorize.enable"
+                    | "llvm.loop.vectorize.width"
+                    | "llvm.loop.interleave.count"
+            )
+        })
+    } else {
+        Vec::new()
+    };
+    let mut enable_ops = [
+        LLVMMDStringInContext2(context, c"llvm.loop.vectorize.enable".as_ptr(), 26),
+        LLVMValueAsMetadata(LLVMConstInt(LLVMInt1TypeInContext(context), 1, 0)),
+    ];
+    props.push(LLVMMDNodeInContext2(
+        context,
+        enable_ops.as_mut_ptr(),
+        enable_ops.len(),
+    ));
+    let mut width_ops = [
+        LLVMMDStringInContext2(context, c"llvm.loop.vectorize.width".as_ptr(), 25),
+        LLVMValueAsMetadata(LLVMConstInt(
+            LLVMInt32TypeInContext(context),
+            u64::from(width),
+            0,
+        )),
+    ];
+    props.push(LLVMMDNodeInContext2(
+        context,
+        width_ops.as_mut_ptr(),
+        width_ops.len(),
+    ));
+    let mut ic_ops = [
+        LLVMMDStringInContext2(context, c"llvm.loop.interleave.count".as_ptr(), 26),
+        LLVMValueAsMetadata(LLVMConstInt(LLVMInt32TypeInContext(context), 1, 0)),
+    ];
+    props.push(LLVMMDNodeInContext2(
+        context,
+        ic_ops.as_mut_ptr(),
+        ic_ops.len(),
+    ));
+    let node = self_referential_metadata_node(context, &props);
+    LLVMSetMetadata(term, kind, LLVMMetadataAsValue(context, node));
+}
+
+/// Remove temporary `onda.defer_unroll` metadata from loop terminators before
+/// final `default<O*>` optimization, preserving any unrelated loop metadata
+/// (such as `llvm.loop.unroll.disable` on wide transcendental loops or
+/// `llvm.loop.isvectorized` on Stage-2 vectorized loops).
 pub(super) unsafe fn clear_deferred_unroll_metadata(module: LLVMModuleRef) {
     let context = LLVMGetModuleContext(module);
     let kind = LLVMGetMDKindIDInContext(context, c"llvm.loop".as_ptr(), 9);
@@ -231,7 +302,20 @@ pub(super) unsafe fn clear_deferred_unroll_metadata(module: LLVMModuleRef) {
                 if !term.is_null() {
                     let md = LLVMGetMetadata(term, kind);
                     if !md.is_null() && md_contains_tag(md, "onda.defer_unroll") {
-                        LLVMSetMetadata(term, kind, std::ptr::null_mut());
+                        let kept = filter_loop_md_properties(md, |name| {
+                            !matches!(
+                                name,
+                                "llvm.loop.unroll.disable"
+                                    | "onda.defer_unroll"
+                                    | "onda.settled_fallback"
+                            )
+                        });
+                        if kept.is_empty() {
+                            LLVMSetMetadata(term, kind, std::ptr::null_mut());
+                        } else {
+                            let node = self_referential_metadata_node(context, &kept);
+                            LLVMSetMetadata(term, kind, LLVMMetadataAsValue(context, node));
+                        }
                     }
                 }
                 bb = LLVMGetNextBasicBlock(bb);
@@ -239,6 +323,43 @@ pub(super) unsafe fn clear_deferred_unroll_metadata(module: LLVMModuleRef) {
         }
         func = LLVMGetNextFunction(func);
     }
+}
+
+unsafe fn filter_loop_md_properties(
+    md_val: LLVMValueRef,
+    keep: impl Fn(&str) -> bool,
+) -> Vec<LLVMMetadataRef> {
+    let n = LLVMGetMDNodeNumOperands(md_val) as usize;
+    if n <= 1 {
+        return Vec::new();
+    }
+    let mut ops = vec![std::ptr::null_mut(); n];
+    LLVMGetMDNodeOperands(md_val, ops.as_mut_ptr());
+    let mut kept = Vec::new();
+    for op in ops.into_iter().skip(1) {
+        if op.is_null() {
+            continue;
+        }
+        let sub_n = LLVMGetMDNodeNumOperands(op) as usize;
+        let mut keep_op = true;
+        if sub_n >= 1 {
+            let mut sub_ops = vec![std::ptr::null_mut(); sub_n];
+            LLVMGetMDNodeOperands(op, sub_ops.as_mut_ptr());
+            let mut len = 0u32;
+            let ptr = LLVMGetMDString(sub_ops[0], &mut len);
+            if !ptr.is_null() {
+                if let Ok(s) =
+                    std::str::from_utf8(std::slice::from_raw_parts(ptr.cast::<u8>(), len as usize))
+                {
+                    keep_op = keep(s);
+                }
+            }
+        }
+        if keep_op {
+            kept.push(LLVMValueAsMetadata(op));
+        }
+    }
+    kept
 }
 
 unsafe fn md_contains_tag(md_val: LLVMValueRef, tag: &str) -> bool {
@@ -270,41 +391,171 @@ unsafe fn md_contains_tag(md_val: LLVMValueRef, tag: &str) -> bool {
     false
 }
 
-fn contains_transcendental_math(statements: &[onda_mir::Statement]) -> bool {
+fn is_transcendental_intrinsic(intrinsic: onda_mir::Intrinsic) -> bool {
+    matches!(
+        intrinsic,
+        onda_mir::Intrinsic::Sin
+            | onda_mir::Intrinsic::Cos
+            | onda_mir::Intrinsic::Tan
+            | onda_mir::Intrinsic::Tanh
+            | onda_mir::Intrinsic::Exp
+            | onda_mir::Intrinsic::Log
+            | onda_mir::Intrinsic::Pow
+            | onda_mir::Intrinsic::Atan
+            | onda_mir::Intrinsic::Atan2
+    )
+}
+
+fn count_local_writes(
+    statements: &[onda_mir::Statement],
+    in_branch: bool,
+    counts: &mut std::collections::HashMap<onda_mir::LocalId, usize>,
+    branch_written: &mut std::collections::HashSet<onda_mir::LocalId>,
+) {
     for stmt in statements {
         match &stmt.kind {
-            StatementKind::Assign {
-                value:
-                    Rvalue::Intrinsic {
-                        intrinsic:
-                            onda_mir::Intrinsic::Sin
-                            | onda_mir::Intrinsic::Cos
-                            | onda_mir::Intrinsic::Tan
-                            | onda_mir::Intrinsic::Tanh
-                            | onda_mir::Intrinsic::Exp
-                            | onda_mir::Intrinsic::Log
-                            | onda_mir::Intrinsic::Pow
-                            | onda_mir::Intrinsic::Atan
-                            | onda_mir::Intrinsic::Atan2,
-                        ..
-                    },
-                ..
-            } => {
-                return true;
+            StatementKind::Assign { destination, .. } => {
+                if let onda_mir::PlaceBase::Local(local) = destination.base {
+                    *counts.entry(local).or_insert(0) += 1;
+                    if in_branch || !destination.projections.is_empty() {
+                        branch_written.insert(local);
+                    }
+                }
+            }
+            StatementKind::Call { results, args, .. } => {
+                for &local in results {
+                    *counts.entry(local).or_insert(0) += 1;
+                    branch_written.insert(local);
+                }
+                for arg in args {
+                    if let onda_mir::CallArgument::Place(place)
+                    | onda_mir::CallArgument::ArrayWindow { array: place, .. } = arg
+                    {
+                        if let onda_mir::PlaceBase::Local(local) = place.base {
+                            *counts.entry(local).or_insert(0) += 1;
+                            branch_written.insert(local);
+                        }
+                    }
+                }
             }
             StatementKind::If {
                 then_block,
                 else_block,
                 ..
-            } if contains_transcendental_math(&then_block.statements)
-                || contains_transcendental_math(&else_block.statements) =>
-            {
-                return true;
+            } => {
+                count_local_writes(&then_block.statements, true, counts, branch_written);
+                count_local_writes(&else_block.statements, true, counts, branch_written);
+            }
+            StatementKind::Loop { body } => {
+                count_local_writes(&body.statements, true, counts, branch_written);
             }
             _ => {}
         }
     }
-    false
+}
+
+fn value_is_index_pure(
+    value: Value,
+    index_pure: &std::collections::HashSet<onda_mir::LocalId>,
+) -> bool {
+    match value {
+        Value::Constant(_) => true,
+        Value::Local(local) => index_pure.contains(&local),
+    }
+}
+
+fn rvalue_is_index_pure(
+    rvalue: &Rvalue,
+    index_pure: &std::collections::HashSet<onda_mir::LocalId>,
+) -> bool {
+    match rvalue {
+        Rvalue::Use(v) => value_is_index_pure(*v, index_pure),
+        Rvalue::Load(place) if place.projections.is_empty() => {
+            matches!(place.base, onda_mir::PlaceBase::Local(local) if index_pure.contains(&local))
+        }
+        Rvalue::Unary { operand, .. } => value_is_index_pure(*operand, index_pure),
+        Rvalue::Binary { lhs, rhs, .. } | Rvalue::Compare { lhs, rhs, .. } => {
+            value_is_index_pure(*lhs, index_pure) && value_is_index_pure(*rhs, index_pure)
+        }
+        Rvalue::Cast { value, .. } => value_is_index_pure(*value, index_pure),
+        Rvalue::Intrinsic { args, .. } => args.iter().all(|v| value_is_index_pure(*v, index_pure)),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `statements` contains a transcendental math call whose
+/// arguments depend on runtime/state data (not purely constants and the loop
+/// induction variable `index`). Index-only transcendentals (e.g. fixed panning
+/// or modal phase tables `sin(f32(i) * c0 + c1)`) constant-fold to zero runtime
+/// cost when LLVM unrolls the loop, so keeping them rolled would cause a ~10x
+/// slowdown.
+fn contains_runtime_transcendental_math(
+    statements: &[onda_mir::Statement],
+    index: onda_mir::LocalId,
+) -> bool {
+    let mut counts = std::collections::HashMap::new();
+    let mut branch_written = std::collections::HashSet::new();
+    count_local_writes(statements, false, &mut counts, &mut branch_written);
+
+    let mut index_pure = std::collections::HashSet::new();
+    index_pure.insert(index);
+
+    fn scan(
+        statements: &[onda_mir::Statement],
+        in_branch: bool,
+        counts: &std::collections::HashMap<onda_mir::LocalId, usize>,
+        branch_written: &std::collections::HashSet<onda_mir::LocalId>,
+        index_pure: &mut std::collections::HashSet<onda_mir::LocalId>,
+    ) -> bool {
+        for stmt in statements {
+            match &stmt.kind {
+                StatementKind::Assign { destination, value } => {
+                    if let Rvalue::Intrinsic { intrinsic, args } = value {
+                        if is_transcendental_intrinsic(*intrinsic)
+                            && !args.iter().all(|v| value_is_index_pure(*v, index_pure))
+                        {
+                            return true;
+                        }
+                    }
+                    if !in_branch {
+                        if let onda_mir::PlaceBase::Local(dst) = destination.base {
+                            if destination.projections.is_empty()
+                                && !branch_written.contains(&dst)
+                                && counts.get(&dst).copied().unwrap_or(0) == 1
+                                && rvalue_is_index_pure(value, index_pure)
+                            {
+                                index_pure.insert(dst);
+                            }
+                        }
+                    }
+                }
+                StatementKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } if scan(
+                    &then_block.statements,
+                    true,
+                    counts,
+                    branch_written,
+                    index_pure,
+                ) || scan(
+                    &else_block.statements,
+                    true,
+                    counts,
+                    branch_written,
+                    index_pure,
+                ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    scan(statements, false, &counts, &branch_written, &mut index_pure)
 }
 
 fn contains_nested_loop(statements: &[onda_mir::Statement]) -> bool {
@@ -324,6 +575,136 @@ fn contains_nested_loop(statements: &[onda_mir::Statement]) -> bool {
         }
     }
     false
+}
+
+fn contains_branchy_state_writes(
+    program: &Program,
+    statements: &[onda_mir::Statement],
+    depth: usize,
+) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let mut masked_writes = 0usize;
+    for stmt in statements {
+        match &stmt.kind {
+            StatementKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                let mut then_bases = std::collections::HashSet::new();
+                let mut else_bases = std::collections::HashSet::new();
+                let mut nested_if_writes = false;
+                collect_branch_state_writes(
+                    program,
+                    &then_block.statements,
+                    depth + 1,
+                    &mut then_bases,
+                    &mut nested_if_writes,
+                );
+                collect_branch_state_writes(
+                    program,
+                    &else_block.statements,
+                    depth + 1,
+                    &mut else_bases,
+                    &mut nested_if_writes,
+                );
+                // Nested conditional state writes (e.g. multi-stage envelope
+                // state machines like `DecayEnv`) or an `if` that writes >= 2
+                // distinct state slots produce expensive masked gathers/stores
+                // when vectorized on narrow AVX2 loops. A simple `if/else` that
+                // updates the same single state slot on both sides lowers to a
+                // branchless `select` + unconditional store and stays vectorizable.
+                let mut union_bases = then_bases.clone();
+                union_bases.extend(else_bases.iter().copied());
+                if nested_if_writes || union_bases.len() >= 2 {
+                    return true;
+                }
+                if then_bases != else_bases {
+                    masked_writes += 1;
+                    if masked_writes >= 2 {
+                        return true;
+                    }
+                }
+            }
+            StatementKind::Call { function, .. } => {
+                if let Some(callee) = program.functions.get(function.index()) {
+                    if contains_branchy_state_writes(program, &callee.body.statements, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn state_base_key(base: onda_mir::PlaceBase) -> Option<(u8, usize)> {
+    match base {
+        onda_mir::PlaceBase::State(id) => Some((0, id.index())),
+        onda_mir::PlaceBase::Parameter(id) => Some((1, id.index())),
+        _ => None,
+    }
+}
+
+fn collect_branch_state_writes(
+    program: &Program,
+    statements: &[onda_mir::Statement],
+    depth: usize,
+    bases: &mut std::collections::HashSet<(u8, usize)>,
+    nested_if_writes: &mut bool,
+) {
+    if depth > 4 || *nested_if_writes || bases.len() >= 2 {
+        return;
+    }
+    for stmt in statements {
+        match &stmt.kind {
+            StatementKind::Assign { destination, .. } => {
+                if let Some(key) = state_base_key(destination.base) {
+                    bases.insert(key);
+                }
+            }
+            StatementKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                let mut sub_bases = std::collections::HashSet::new();
+                collect_branch_state_writes(
+                    program,
+                    &then_block.statements,
+                    depth + 1,
+                    &mut sub_bases,
+                    nested_if_writes,
+                );
+                collect_branch_state_writes(
+                    program,
+                    &else_block.statements,
+                    depth + 1,
+                    &mut sub_bases,
+                    nested_if_writes,
+                );
+                if !sub_bases.is_empty() {
+                    *nested_if_writes = true;
+                    bases.extend(sub_bases);
+                }
+            }
+            StatementKind::Call { function, .. } => {
+                if let Some(callee) = program.functions.get(function.index()) {
+                    collect_branch_state_writes(
+                        program,
+                        &callee.body.statements,
+                        depth + 1,
+                        bases,
+                        nested_if_writes,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn cheap_memory_body(program: &Program, function: &Function, body: &[onda_mir::Statement]) -> bool {

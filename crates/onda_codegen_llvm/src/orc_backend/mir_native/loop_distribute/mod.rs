@@ -31,7 +31,8 @@ use llvm_sys::{
 use super::codegen_diagnostic;
 use super::inline_math::mark_likely_branch;
 use super::llvm_ir_utils::{
-    has_external_uses_outside_blocks, is_process_function, state_array_byte_range,
+    abi_alignment, abi_byte_size, emit_lifetime_marker, has_external_uses_outside_blocks,
+    is_process_function,
 };
 use super::loop_metadata::ParallelLoop;
 use super::settled_loop::{
@@ -43,598 +44,22 @@ use super::settled_loop::{
 use super::target_tuning::TargetTuning;
 use crate::MirCodegenError;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum CanonicalLatchKind {
-    Eq,
-    Signed,
-    Unsigned,
-}
+mod alias_guard;
+mod canonical_iv;
+mod mem_access;
+#[cfg(test)]
+mod tests;
 
-#[derive(Clone, Copy)]
-pub(super) struct CanonicalIv {
-    pub phi: LLVMValueRef,
-    pub ty: LLVMTypeRef,
-    pub init: LLVMValueRef,
-    pub back: LLVMValueRef,
-    pub end: LLVMValueRef,
-    pub latch_cmp: LLVMValueRef,
-    pub latch_br: LLVMValueRef,
-    pub latch_kind: CanonicalLatchKind,
-}
+pub(super) use alias_guard::AudioAliasGuardPlan;
+pub(super) use canonical_iv::{match_canonical_iv, CanonicalIv, CanonicalLatchKind};
+pub(super) use mem_access::{classify_mem_access, root_pointer, MemAccess};
 
-impl CanonicalIv {
-    /// Returns true if `init` and `end` are integer constants proven to produce
-    /// at least one iteration under `latch_kind`'s comparison semantics.
-    pub(super) unsafe fn is_proven_positive(&self) -> bool {
-        if LLVMIsAConstantInt(self.init).is_null() || LLVMIsAConstantInt(self.end).is_null() {
-            return false;
-        }
-        match self.latch_kind {
-            CanonicalLatchKind::Signed => {
-                LLVMConstIntGetSExtValue(self.init) < LLVMConstIntGetSExtValue(self.end)
-            }
-            CanonicalLatchKind::Unsigned => {
-                LLVMConstIntGetZExtValue(self.init) < LLVMConstIntGetZExtValue(self.end)
-            }
-            CanonicalLatchKind::Eq => {
-                LLVMConstIntGetZExtValue(self.init) != LLVMConstIntGetZExtValue(self.end)
-            }
-        }
-    }
-
-    /// Returns true if `init` and `end` are integer constants whose exact trip
-    /// count is a nonzero multiple of `chunk_size`.
-    pub(super) unsafe fn is_exact_chunk_multiple(&self, chunk_size: u64) -> bool {
-        if chunk_size == 0
-            || LLVMIsAConstantInt(self.init).is_null()
-            || LLVMIsAConstantInt(self.end).is_null()
-        {
-            return false;
-        }
-        let trips = match self.latch_kind {
-            CanonicalLatchKind::Signed => {
-                let s = LLVMConstIntGetSExtValue(self.init);
-                let e = LLVMConstIntGetSExtValue(self.end);
-                if e <= s {
-                    return false;
-                }
-                (i128::from(e) - i128::from(s)) as u64
-            }
-            CanonicalLatchKind::Unsigned | CanonicalLatchKind::Eq => {
-                let s = LLVMConstIntGetZExtValue(self.init);
-                let e = LLVMConstIntGetZExtValue(self.end);
-                if e <= s {
-                    return false;
-                }
-                e - s
-            }
-        };
-        trips >= chunk_size && trips.is_multiple_of(chunk_size)
-    }
-
-    /// Build a runtime `i1` guard proving that the loop executes `end - init >= 1`
-    /// iterations (excluding post-tested loops entered with `end <= init`).
-    pub(super) unsafe fn build_positive_trip_guard(&self, b: LLVMBuilderRef) -> LLVMValueRef {
-        let pred = match self.latch_kind {
-            CanonicalLatchKind::Signed => LLVMIntPredicate::LLVMIntSLT,
-            CanonicalLatchKind::Unsigned => LLVMIntPredicate::LLVMIntULT,
-            CanonicalLatchKind::Eq => LLVMIntPredicate::LLVMIntNE,
-        };
-        LLVMBuildICmp(b, pred, self.init, self.end, c"iv.pos".as_ptr())
-    }
-
-    /// Add an induction offset/step to a rewritten IV value, preserving `nsw`
-    /// only when the loop's signed latch guarantees no signed wraparound.
-    pub(super) unsafe fn build_iv_add(
-        &self,
-        b: LLVMBuilderRef,
-        lhs: LLVMValueRef,
-        rhs: LLVMValueRef,
-        name: &std::ffi::CStr,
-    ) -> LLVMValueRef {
-        if self.latch_kind == CanonicalLatchKind::Signed {
-            LLVMBuildNSWAdd(b, lhs, rhs, name.as_ptr())
-        } else {
-            LLVMBuildAdd(b, lhs, rhs, name.as_ptr())
-        }
-    }
-
-    /// Returns true if `self.back` is referenced inside `orig_bb` by any
-    /// instruction outside the loop IV skeleton (`self.phi`, `self.latch_cmp`).
-    pub(super) unsafe fn back_used_in_body(&self, orig_bb: LLVMBasicBlockRef) -> bool {
-        let mut u = LLVMGetFirstUse(self.back);
-        while !u.is_null() {
-            let ui = LLVMIsAInstruction(LLVMGetUser(u));
-            if !ui.is_null()
-                && LLVMGetInstructionParent(ui) == orig_bb
-                && ui != self.phi
-                && ui != self.latch_cmp
-            {
-                return true;
-            }
-            u = LLVMGetNextUse(u);
-        }
-        false
-    }
-
-    /// Map `self.phi -> mapped_iv` into `val_map`, and when `self.back` has
-    /// in-body users in `orig_bb`, also materialize and map `self.back ->
-    /// mapped_iv + 1` so cloned instructions never retain stale references to
-    /// `self.back` in `orig_bb`.
-    pub(super) unsafe fn insert_mapped(
-        &self,
-        b: LLVMBuilderRef,
-        orig_bb: LLVMBasicBlockRef,
-        mapped_iv: LLVMValueRef,
-        val_map: &mut HashMap<LLVMValueRef, LLVMValueRef>,
-    ) {
-        val_map.insert(self.phi, mapped_iv);
-        if self.back_used_in_body(orig_bb) {
-            let one = LLVMConstInt(self.ty, 1, 0);
-            let mapped_back = self.build_iv_add(b, mapped_iv, one, c"iv.next");
-            val_map.insert(self.back, mapped_back);
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MemAccess {
-    ReadOnly,
-    AudioInput {
-        base: LLVMValueRef,
-        elem_bytes: u64,
-        offset: Option<LLVMValueRef>,
-    },
-    AudioOutput {
-        base: LLVMValueRef,
-        elem_bytes: u64,
-        offset: Option<LLVMValueRef>,
-    },
-    StateRegion {
-        root_off: i64,
-        byte_len: i64,
-    },
-    LocalAlloca(LLVMValueRef),
-    Unknown,
-}
-
-unsafe fn is_bufferable_type(ty: LLVMTypeRef) -> bool {
-    match LLVMGetTypeKind(ty) {
-        LLVMTypeKind::LLVMFloatTypeKind | LLVMTypeKind::LLVMDoubleTypeKind => true,
-        LLVMTypeKind::LLVMIntegerTypeKind => matches!(LLVMGetIntTypeWidth(ty), 8 | 16 | 32 | 64),
-        LLVMTypeKind::LLVMVectorTypeKind => {
-            let elem = LLVMGetElementType(ty);
-            matches!(
-                LLVMGetTypeKind(elem),
-                LLVMTypeKind::LLVMFloatTypeKind | LLVMTypeKind::LLVMDoubleTypeKind
-            ) || (LLVMGetTypeKind(elem) == LLVMTypeKind::LLVMIntegerTypeKind
-                && matches!(LLVMGetIntTypeWidth(elem), 8 | 16 | 32 | 64))
-        }
-        _ => false,
-    }
-}
-
-pub(super) unsafe fn match_canonical_iv(lp: &SimpleLoop) -> Option<CanonicalIv> {
-    if lp.blocks.len() != 1 || lp.header != lp.latch || lp.exit_from != lp.latch {
-        return None;
-    }
-    let bb = lp.header;
-    let latch_br = LLVMGetBasicBlockTerminator(bb);
-    if latch_br.is_null()
-        || LLVMGetInstructionOpcode(latch_br) != LLVMOpcode::LLVMBr
-        || LLVMGetNumSuccessors(latch_br) != 2
-    {
-        return None;
-    }
-    let cond = LLVMGetCondition(latch_br);
-    let latch_cmp = LLVMIsAInstruction(cond);
-    if latch_cmp.is_null()
-        || LLVMGetInstructionOpcode(latch_cmp) != LLVMOpcode::LLVMICmp
-        || LLVMGetInstructionParent(latch_cmp) != bb
-    {
-        return None;
-    }
-    // Rewriting passes omit `latch_cmp` and rebuild their own loop exit check,
-    // so require `latch_br` to be `latch_cmp`'s sole user (neither in-block
-    // CSE'd users nor external uses).
-    let first_cmp_use = LLVMGetFirstUse(latch_cmp);
-    if first_cmp_use.is_null()
-        || !LLVMGetNextUse(first_cmp_use).is_null()
-        || LLVMGetUser(first_cmp_use) != latch_br
-    {
-        return None;
-    }
-    let pred = LLVMGetICmpPredicate(latch_cmp);
-    let c0 = LLVMGetOperand(latch_cmp, 0);
-    let c1 = LLVMGetOperand(latch_cmp, 1);
-
-    for phi in header_phis(bb) {
-        let ty = LLVMTypeOf(phi);
-        if LLVMGetTypeKind(ty) != LLVMTypeKind::LLVMIntegerTypeKind {
-            continue;
-        }
-        let width = LLVMGetIntTypeWidth(ty);
-        if width != 32 && width != 64 {
-            continue;
-        }
-        let Some(init) = phi_incoming_for(phi, lp.preheader) else {
-            continue;
-        };
-        let Some(back) = phi_incoming_for(phi, bb) else {
-            continue;
-        };
-        let back_inst = LLVMIsAInstruction(back);
-        if back_inst.is_null()
-            || LLVMGetInstructionOpcode(back_inst) != LLVMOpcode::LLVMAdd
-            || LLVMGetInstructionParent(back_inst) != bb
-        {
-            continue;
-        }
-        let a0 = LLVMGetOperand(back_inst, 0);
-        let a1 = LLVMGetOperand(back_inst, 1);
-        let is_unit_step =
-            (a0 == phi && !LLVMIsAConstantInt(a1).is_null() && LLVMConstIntGetSExtValue(a1) == 1)
-                || (a1 == phi
-                    && !LLVMIsAConstantInt(a0).is_null()
-                    && LLVMConstIntGetSExtValue(a0) == 1);
-        if !is_unit_step {
-            continue;
-        }
-
-        // Check `back == end` (exit on true if !continue_on_true) or `back < end` etc.
-        let (end_val, latch_kind) = if c0 == back && !is_defined_in_loop(c1, &lp.block_set) {
-            let kind = match pred {
-                LLVMIntPredicate::LLVMIntEQ if !lp.continue_on_true => Some(CanonicalLatchKind::Eq),
-                LLVMIntPredicate::LLVMIntNE if lp.continue_on_true => Some(CanonicalLatchKind::Eq),
-                LLVMIntPredicate::LLVMIntULT if lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Unsigned)
-                }
-                LLVMIntPredicate::LLVMIntUGE if !lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Unsigned)
-                }
-                LLVMIntPredicate::LLVMIntSLT if lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Signed)
-                }
-                LLVMIntPredicate::LLVMIntSGE if !lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Signed)
-                }
-                _ => None,
-            };
-            (c1, kind)
-        } else if c1 == back && !is_defined_in_loop(c0, &lp.block_set) {
-            let kind = match pred {
-                LLVMIntPredicate::LLVMIntEQ if !lp.continue_on_true => Some(CanonicalLatchKind::Eq),
-                LLVMIntPredicate::LLVMIntNE if lp.continue_on_true => Some(CanonicalLatchKind::Eq),
-                LLVMIntPredicate::LLVMIntUGT if lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Unsigned)
-                }
-                LLVMIntPredicate::LLVMIntULE if !lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Unsigned)
-                }
-                LLVMIntPredicate::LLVMIntSGT if lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Signed)
-                }
-                LLVMIntPredicate::LLVMIntSLE if !lp.continue_on_true => {
-                    Some(CanonicalLatchKind::Signed)
-                }
-                _ => None,
-            };
-            (c0, kind)
-        } else {
-            continue;
-        };
-        let Some(latch_kind) = latch_kind else {
-            continue;
-        };
-
-        return Some(CanonicalIv {
-            phi,
-            ty,
-            init,
-            back,
-            end: end_val,
-            latch_cmp,
-            latch_br,
-            latch_kind,
-        });
-    }
-    None
-}
-
-pub(super) unsafe fn root_pointer(mut ptr: LLVMValueRef) -> LLVMValueRef {
-    for _ in 0..16 {
-        let inst = LLVMIsAInstruction(ptr);
-        if inst.is_null() {
-            return ptr;
-        }
-        match LLVMGetInstructionOpcode(inst) {
-            LLVMOpcode::LLVMGetElementPtr
-            | LLVMOpcode::LLVMBitCast
-            | LLVMOpcode::LLVMAddrSpaceCast => {
-                ptr = LLVMGetOperand(inst, 0);
-            }
-            _ => return ptr,
-        }
-    }
-    ptr
-}
-
-pub(super) unsafe fn classify_mem_access(
-    inst: LLVMValueRef,
-    is_store: bool,
-    iv: LLVMValueRef,
-    lp: &SimpleLoop,
-    state_param: LLVMValueRef,
-    param_param: LLVMValueRef,
-) -> Option<MemAccess> {
-    if is_volatile_or_atomic(inst) {
-        return None;
-    }
-    let ptr = LLVMGetOperand(inst, if is_store { 1 } else { 0 });
-    let val_ty = if is_store {
-        LLVMTypeOf(LLVMGetOperand(inst, 0))
-    } else {
-        LLVMTypeOf(inst)
-    };
-    let elem_bytes = scalar_or_vec_byte_size(val_ty)? as u64;
-
-    // 1. Constant global or read-only parameter storage.
-    let root = root_pointer(ptr);
-    if !is_store {
-        if !LLVMIsAGlobalVariable(root).is_null() && LLVMIsGlobalConstant(root) != 0 {
-            return Some(MemAccess::ReadOnly);
-        }
-        if !param_param.is_null() && root == param_param {
-            return Some(MemAccess::ReadOnly);
-        }
-    }
-
-    // 2. State storage (`state_param` + constant offset, scalar or fixed array).
-    if root == state_param {
-        if let Some(off) = constant_state_offset(ptr, state_param) {
-            return Some(MemAccess::StateRegion {
-                root_off: off,
-                byte_len: elem_bytes as i64,
-            });
-        }
-        // Check `gep inbounds [N x T], base_state_ptr, 0, dyn_idx` (e.g. delay line).
-        if let Some((lo, hi)) = state_array_byte_range(ptr, state_param) {
-            return Some(MemAccess::StateRegion {
-                root_off: lo,
-                byte_len: hi - lo,
-            });
-        }
-        return Some(MemAccess::Unknown);
-    }
-
-    // 3. Stack `alloca`.
-    if !LLVMIsAAllocaInst(root).is_null() {
-        return Some(MemAccess::LocalAlloca(root));
-    }
-
-    // 4. Linearly-indexed loop-invariant channel pointer (`gep T, base, iv` or `gep T, base, add(inv, iv)`).
-    //    Ensure `base` cannot alias `state_param` or a local stack `alloca`
-    //    (e.g. a hoisted `select`/`phi` between local arrays or a slice pointer loaded from an alloca).
-    let gep = LLVMIsAInstruction(ptr);
-    if !gep.is_null()
-        && LLVMGetInstructionOpcode(gep) == LLVMOpcode::LLVMGetElementPtr
-        && LLVMGetNumOperands(gep) == 2
-    {
-        let base = LLVMGetOperand(gep, 0);
-        let idx = LLVMGetOperand(gep, 1);
-        let idx_offset = if idx == iv {
-            Some(None)
-        } else {
-            let idx_inst = LLVMIsAInstruction(idx);
-            if !idx_inst.is_null()
-                && LLVMGetInstructionParent(idx_inst) == lp.header
-                && LLVMGetInstructionOpcode(idx_inst) == LLVMOpcode::LLVMAdd
-            {
-                let a = LLVMGetOperand(idx_inst, 0);
-                let b = LLVMGetOperand(idx_inst, 1);
-                if a == iv && !is_defined_in_loop(b, &lp.block_set) {
-                    Some(Some(b))
-                } else if b == iv && !is_defined_in_loop(a, &lp.block_set) {
-                    Some(Some(a))
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(offset) = idx_offset {
-            if !is_defined_in_loop(base, &lp.block_set)
-                && !pointer_may_alias_state_or_alloca(base, state_param, 8)
-            {
-                if let Some(gep_bytes) = scalar_or_vec_byte_size(LLVMGetGEPSourceElementType(gep)) {
-                    if gep_bytes as u64 == elem_bytes {
-                        return Some(if is_store {
-                            MemAccess::AudioOutput {
-                                base,
-                                elem_bytes,
-                                offset,
-                            }
-                        } else {
-                            MemAccess::AudioInput {
-                                base,
-                                elem_bytes,
-                                offset,
-                            }
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    Some(MemAccess::Unknown)
-}
-
-/// Conservatively returns `true` when `ptr` might derive from `state_param` or
-/// any local stack `alloca` (directly, through `select`/`phi`, or loaded from
-/// state/alloca storage such as a slice descriptor).
-unsafe fn pointer_may_alias_state_or_alloca(
-    ptr: LLVMValueRef,
-    state_param: LLVMValueRef,
-    depth: u8,
-) -> bool {
-    let root = root_pointer(ptr);
-    if (!state_param.is_null() && root == state_param) || !LLVMIsAAllocaInst(root).is_null() {
-        return true;
-    }
-    let inst = LLVMIsAInstruction(root);
-    if inst.is_null() {
-        return false;
-    }
-    if depth == 0 {
-        return true;
-    }
-    match LLVMGetInstructionOpcode(inst) {
-        LLVMOpcode::LLVMSelect => {
-            pointer_may_alias_state_or_alloca(LLVMGetOperand(inst, 1), state_param, depth - 1)
-                || pointer_may_alias_state_or_alloca(
-                    LLVMGetOperand(inst, 2),
-                    state_param,
-                    depth - 1,
-                )
-        }
-        LLVMOpcode::LLVMPHI => {
-            let count = LLVMCountIncoming(inst);
-            (0..count).any(|i| {
-                pointer_may_alias_state_or_alloca(
-                    LLVMGetIncomingValue(inst, i),
-                    state_param,
-                    depth - 1,
-                )
-            })
-        }
-        LLVMOpcode::LLVMLoad => {
-            pointer_may_alias_state_or_alloca(LLVMGetOperand(inst, 0), state_param, depth - 1)
-        }
-        _ => true,
-    }
-}
-
-fn state_regions_overlap(a_off: i64, a_len: i64, b_off: i64, b_len: i64) -> bool {
-    a_off < b_off.saturating_add(b_len) && b_off < a_off.saturating_add(a_len)
-}
-
-unsafe fn is_rematerializable_iv_expr(
-    inst: LLVMValueRef,
-    iv: LLVMValueRef,
-    remat_set: &HashSet<LLVMValueRef>,
-    written_local_allocas: &HashMap<LLVMValueRef, usize>,
-    has_unknown_store: bool,
-    body: &HashSet<LLVMBasicBlockRef>,
-) -> bool {
-    if has_external_uses_outside_blocks(inst, body) {
-        return false;
-    }
-    match LLVMGetInstructionOpcode(inst) {
-        LLVMOpcode::LLVMAdd | LLVMOpcode::LLVMAnd => {
-            let a = LLVMGetOperand(inst, 0);
-            let b = LLVMGetOperand(inst, 1);
-            let a_ok = a == iv || remat_set.contains(&a);
-            let b_ok = b == iv || remat_set.contains(&b);
-            (a_ok && !is_defined_in_loop(b, body)) || (b_ok && !is_defined_in_loop(a, body))
-        }
-        LLVMOpcode::LLVMZExt | LLVMOpcode::LLVMSExt | LLVMOpcode::LLVMTrunc => {
-            let src = LLVMGetOperand(inst, 0);
-            src == iv || remat_set.contains(&src)
-        }
-        LLVMOpcode::LLVMGetElementPtr => {
-            let n = LLVMGetNumOperands(inst) as u32;
-            let mut uses_iv_or_remat = false;
-            for oi in 0..n {
-                let op = LLVMGetOperand(inst, oi);
-                if op == iv || remat_set.contains(&op) {
-                    uses_iv_or_remat = true;
-                } else if is_defined_in_loop(op, body) {
-                    return false;
-                }
-            }
-            uses_iv_or_remat
-        }
-        // Read-only IV-indexed stack buffer load (e.g. delay-decouple `dd.rd[k]`):
-        // already resident in an immutable `[64 x T]` L1 array, so rematerializing
-        // avoids allocating redundant inter-stage `dist.buf` copies.
-        LLVMOpcode::LLVMLoad => {
-            if has_unknown_store || is_volatile_or_atomic(inst) {
-                return false;
-            }
-            let ptr = LLVMGetOperand(inst, 0);
-            if !remat_set.contains(&ptr) {
-                return false;
-            }
-            let root = root_pointer(ptr);
-            !LLVMIsAAllocaInst(root).is_null() && !written_local_allocas.contains_key(&root)
-        }
-        _ => false,
-    }
-}
-
-/// Returns `true` when `ptr` is a provably injective affine GEP into `alloca`
-/// indexed by `iv` (no bitwise masking or constant-slot overwrite), ensuring
-/// distinct loop iterations write disjoint elements of `alloca`.
-unsafe fn is_injective_iv_alloca_gep(
-    ptr: LLVMValueRef,
-    alloca: LLVMValueRef,
-    iv: LLVMValueRef,
-    body: &HashSet<LLVMBasicBlockRef>,
-) -> bool {
-    let gep = LLVMIsAInstruction(ptr);
-    if gep.is_null() || LLVMGetInstructionOpcode(gep) != LLVMOpcode::LLVMGetElementPtr {
-        return false;
-    }
-    let n = LLVMGetNumOperands(gep) as u32;
-    if n < 2 {
-        return false;
-    }
-    // Base pointer must be `alloca` itself or a loop-invariant GEP from `alloca`.
-    let base = LLVMGetOperand(gep, 0);
-    if base != alloca && (is_defined_in_loop(base, body) || root_pointer(base) != alloca) {
-        return false;
-    }
-    // All leading indices (if any) must be loop-invariant; the final index must
-    // be an injective unit-stride function of `iv` (`iv`, `zext/sext(iv)`, or
-    // `add(iv_or_ext, invariant)`).
-    for oi in 1..n - 1 {
-        if is_defined_in_loop(LLVMGetOperand(gep, oi), body) {
-            return false;
-        }
-    }
-    let mut idx = LLVMGetOperand(gep, n - 1);
-    let mut depth = 0u8;
-    while depth < 4 {
-        if idx == iv {
-            return true;
-        }
-        let inst = LLVMIsAInstruction(idx);
-        if inst.is_null() {
-            return false;
-        }
-        match LLVMGetInstructionOpcode(inst) {
-            LLVMOpcode::LLVMZExt | LLVMOpcode::LLVMSExt => {
-                idx = LLVMGetOperand(inst, 0);
-            }
-            LLVMOpcode::LLVMAdd => {
-                let a = LLVMGetOperand(inst, 0);
-                let b = LLVMGetOperand(inst, 1);
-                if !is_defined_in_loop(b, body) {
-                    idx = a;
-                } else if !is_defined_in_loop(a, body) {
-                    idx = b;
-                } else {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-        depth += 1;
-    }
-    false
-}
+#[cfg(test)]
+use alias_guard::build_audio_disjoint_guard;
+use mem_access::{
+    is_bufferable_type, is_injective_iv_alloca_gep, is_rematerializable_iv_expr,
+    state_regions_overlap,
+};
 
 /// Iterative Tarjan's SCC returning components in topological order
 /// (producers before consumers).
@@ -819,8 +244,6 @@ unsafe fn inst_simd_work_weight(inst: LLVMValueRef, lp: &SimpleLoop) -> usize {
                 || name.starts_with("llvm.trunc.")
                 || name.starts_with("llvm.round.")
                 || name.starts_with("llvm.rint.")
-                || name.starts_with("llvm.fptosi.sat.")
-                || name.starts_with("llvm.fptoui.sat.")
             {
                 3
             } else if name.starts_with("llvm.minnum.")
@@ -868,346 +291,6 @@ impl Stage {
         self.expensive_math_ops += other.expensive_math_ops;
         self.fp_ops += other.fp_ops;
     }
-}
-
-/// Authoritative validation and emission boundary for runtime audio-buffer
-/// alias guards across loop transforms.
-///
-/// Enforces:
-/// 1. Same-base read/write or duplicate accesses must agree on element width.
-/// 2. Mixed element widths require `iv.init == 0` (so base-pointer distances
-///    align with iteration 0) and always use full trip-count extent rather than
-///    a fixed window extent (different strides close initial gaps mid-loop).
-/// 3. Fixed window extents are permitted only when every read and write buffer
-///    advances at the exact same element byte stride.
-pub(super) struct AudioAliasGuardPlan {
-    writes: Vec<(LLVMValueRef, u64)>,
-    reads_only: Vec<(LLVMValueRef, u64)>,
-    max_elem_bytes: u64,
-    window_elems: Option<u64>,
-}
-
-impl AudioAliasGuardPlan {
-    pub(super) unsafe fn new(
-        writes_raw: &[(LLVMValueRef, u64)],
-        reads_raw: &[(LLVMValueRef, u64)],
-        iv: &CanonicalIv,
-        window_elems: Option<u64>,
-    ) -> Option<Self> {
-        let mut writes: Vec<(LLVMValueRef, u64)> = Vec::with_capacity(writes_raw.len());
-        let mut max_elem_bytes: u64 = 0;
-        for &(wb, web) in writes_raw {
-            if web == 0 {
-                return None;
-            }
-            if let Some(&(_, prev_eb)) = writes.iter().find(|&&(b, _)| b == wb) {
-                if prev_eb != web {
-                    return None;
-                }
-            } else {
-                writes.push((wb, web));
-                max_elem_bytes = max_elem_bytes.max(web);
-            }
-        }
-        let mut reads_only: Vec<(LLVMValueRef, u64)> = Vec::with_capacity(reads_raw.len());
-        for &(rb, reb) in reads_raw {
-            if reb == 0 {
-                return None;
-            }
-            if let Some(&(_, web)) = writes.iter().find(|&&(wb, _)| wb == rb) {
-                if web != reb {
-                    return None;
-                }
-                continue;
-            }
-            if let Some(&(_, prev_eb)) = reads_only.iter().find(|&&(b, _)| b == rb) {
-                if prev_eb != reb {
-                    return None;
-                }
-            } else {
-                reads_only.push((rb, reb));
-                max_elem_bytes = max_elem_bytes.max(reb);
-            }
-        }
-        let all_same_elem = writes
-            .iter()
-            .chain(reads_only.iter())
-            .all(|&(_, eb)| eb == max_elem_bytes);
-        let init_is_zero =
-            !LLVMIsAConstantInt(iv.init).is_null() && LLVMConstIntGetZExtValue(iv.init) == 0;
-        if !all_same_elem && !init_is_zero {
-            return None;
-        }
-        Some(Self {
-            writes,
-            reads_only,
-            max_elem_bytes,
-            // Window-sized base-pointer checks are only invariant across
-            // iterations/chunks when all buffers advance at the same stride.
-            window_elems: all_same_elem.then_some(window_elems).flatten(),
-        })
-    }
-
-    pub(super) fn needs_guard(&self) -> bool {
-        !self.writes.is_empty() && (!self.reads_only.is_empty() || self.writes.len() >= 2)
-    }
-
-    pub(super) unsafe fn emit(
-        &self,
-        context: LLVMContextRef,
-        module: LLVMModuleRef,
-        gb: LLVMBuilderRef,
-        iv: &CanonicalIv,
-    ) -> Option<LLVMValueRef> {
-        if !self.needs_guard() {
-            return None;
-        }
-        if let Some(w_elems) = self.window_elems {
-            if let Some(extent_bytes) = w_elems.checked_mul(self.max_elem_bytes) {
-                return Some(build_audio_disjoint_guard(
-                    context,
-                    module,
-                    gb,
-                    &self.writes,
-                    &self.reads_only,
-                    extent_bytes,
-                ));
-            }
-        }
-        Some(build_audio_disjoint_guard_for_trip(
-            context,
-            module,
-            gb,
-            &self.writes,
-            &self.reads_only,
-            iv,
-            self.max_elem_bytes,
-        ))
-    }
-}
-
-unsafe fn build_audio_disjoint_guard(
-    context: LLVMContextRef,
-    module: LLVMModuleRef,
-    gb: LLVMBuilderRef,
-    writes: &[(LLVMValueRef, u64)],
-    reads_only: &[(LLVMValueRef, u64)],
-    extent_bytes: u64,
-) -> LLVMValueRef {
-    let intptr_ty = llvm_sys::target::LLVMIntPtrTypeInContext(
-        context,
-        llvm_sys::target::LLVMGetModuleDataLayout(module),
-    );
-    let extent = LLVMConstInt(intptr_ty, extent_bytes, 0);
-    build_audio_disjoint_guard_extent(context, module, gb, writes, reads_only, extent)
-}
-
-/// Build a runtime audio-buffer disjointness guard whose byte extent is derived
-/// from the loop's actual trip count `(iv.end - iv.init) * elem_bytes`, preventing
-/// under-sized guards when a loop runs for more than `block_size` iterations.
-unsafe fn build_audio_disjoint_guard_for_trip(
-    context: LLVMContextRef,
-    module: LLVMModuleRef,
-    gb: LLVMBuilderRef,
-    writes: &[(LLVMValueRef, u64)],
-    reads_only: &[(LLVMValueRef, u64)],
-    iv: &CanonicalIv,
-    elem_bytes: u64,
-) -> LLVMValueRef {
-    let intptr_ty = llvm_sys::target::LLVMIntPtrTypeInContext(
-        context,
-        llvm_sys::target::LLVMGetModuleDataLayout(module),
-    );
-    let init_is_zero =
-        !LLVMIsAConstantInt(iv.init).is_null() && LLVMConstIntGetZExtValue(iv.init) == 0;
-    let trip = if init_is_zero {
-        iv.end
-    } else {
-        LLVMBuildSub(gb, iv.end, iv.init, c"dtrip".as_ptr())
-    };
-    let mut bounds_ok = LLVMBuildICmp(
-        gb,
-        LLVMIntPredicate::LLVMIntUGT,
-        iv.end,
-        iv.init,
-        c"dgt".as_ptr(),
-    );
-    let iv_bits = LLVMGetIntTypeWidth(iv.ty);
-    let ptr_bits = LLVMGetIntTypeWidth(intptr_ty);
-    let trip_ptr = if iv_bits < ptr_bits {
-        LLVMBuildZExt(gb, trip, intptr_ty, c"dtrip.p".as_ptr())
-    } else if iv_bits > ptr_bits {
-        let max_ptr = if ptr_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << ptr_bits) - 1
-        };
-        let fits = LLVMBuildICmp(
-            gb,
-            LLVMIntPredicate::LLVMIntULE,
-            trip,
-            LLVMConstInt(iv.ty, max_ptr / elem_bytes.max(1), 0),
-            c"dfit".as_ptr(),
-        );
-        bounds_ok = LLVMBuildAnd(gb, bounds_ok, fits, c"dbok".as_ptr());
-        LLVMBuildTrunc(gb, trip, intptr_ty, c"dtrip.p".as_ptr())
-    } else {
-        let max_ptr = if ptr_bits >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << ptr_bits) - 1
-        };
-        let fits = LLVMBuildICmp(
-            gb,
-            LLVMIntPredicate::LLVMIntULE,
-            trip,
-            LLVMConstInt(iv.ty, max_ptr / elem_bytes.max(1), 0),
-            c"dfit".as_ptr(),
-        );
-        bounds_ok = LLVMBuildAnd(gb, bounds_ok, fits, c"dbok".as_ptr());
-        trip
-    };
-    let extent = LLVMBuildMul(
-        gb,
-        trip_ptr,
-        LLVMConstInt(intptr_ty, elem_bytes.max(1), 0),
-        c"dext".as_ptr(),
-    );
-    let disj = build_audio_disjoint_guard_extent(context, module, gb, writes, reads_only, extent);
-    LLVMBuildAnd(gb, bounds_ok, disj, c"daok".as_ptr())
-}
-
-unsafe fn build_audio_disjoint_guard_extent(
-    context: LLVMContextRef,
-    module: LLVMModuleRef,
-    gb: LLVMBuilderRef,
-    writes: &[(LLVMValueRef, u64)],
-    reads_only: &[(LLVMValueRef, u64)],
-    extent: LLVMValueRef,
-) -> LLVMValueRef {
-    let intptr_ty = llvm_sys::target::LLVMIntPtrTypeInContext(
-        context,
-        llvm_sys::target::LLVMGetModuleDataLayout(module),
-    );
-    let w_addrs: Vec<(LLVMValueRef, u64)> = writes
-        .iter()
-        .map(|&(p, eb)| (LLVMBuildPtrToInt(gb, p, intptr_ty, c"dwa".as_ptr()), eb))
-        .collect();
-    let r_addrs: Vec<(LLVMValueRef, u64)> = reads_only
-        .iter()
-        .map(|&(p, eb)| (LLVMBuildPtrToInt(gb, p, intptr_ty, c"dra".as_ptr()), eb))
-        .collect();
-
-    let mut safe = LLVMConstInt(LLVMInt1TypeInContext(context), 1, 0);
-    if w_addrs.len() + r_addrs.len() <= 6 {
-        let mut check_pair = |a: LLVMValueRef, b: LLVMValueRef, allow_equal: bool| {
-            let before = LLVMBuildICmp(gb, LLVMIntPredicate::LLVMIntULT, a, b, c"dlt".as_ptr());
-            let ab = LLVMBuildSub(gb, b, a, c"dab".as_ptr());
-            let ba = LLVMBuildSub(gb, a, b, c"dba".as_ptr());
-            let dist = LLVMBuildSelect(gb, before, ab, ba, c"ddist".as_ptr());
-            let disj = LLVMBuildICmp(
-                gb,
-                LLVMIntPredicate::LLVMIntUGE,
-                dist,
-                extent,
-                c"ddisj".as_ptr(),
-            );
-            let ok = if allow_equal {
-                let eq = LLVMBuildICmp(gb, LLVMIntPredicate::LLVMIntEQ, a, b, c"deq".as_ptr());
-                LLVMBuildOr(gb, eq, disj, c"dpok".as_ptr())
-            } else {
-                disj
-            };
-            safe = LLVMBuildAnd(gb, safe, ok, c"dsok".as_ptr());
-        };
-        for i in 0..w_addrs.len() {
-            for j in i + 1..w_addrs.len() {
-                check_pair(w_addrs[i].0, w_addrs[j].0, false);
-            }
-            for &(r, r_eb) in &r_addrs {
-                // In-place `w == r` is sound only when element widths match; mixed
-                // widths (e.g. `f32` read vs `f64` write) clobber later iterations.
-                check_pair(w_addrs[i].0, r, w_addrs[i].1 == r_eb);
-            }
-        }
-    } else {
-        for i in 1..w_addrs.len() {
-            let gt = LLVMBuildICmp(
-                gb,
-                LLVMIntPredicate::LLVMIntUGT,
-                w_addrs[i].0,
-                w_addrs[i - 1].0,
-                c"dwgt".as_ptr(),
-            );
-            let gap = LLVMBuildSub(gb, w_addrs[i].0, w_addrs[i - 1].0, c"dwgap".as_ptr());
-            let far = LLVMBuildICmp(
-                gb,
-                LLVMIntPredicate::LLVMIntUGE,
-                gap,
-                extent,
-                c"dwfar".as_ptr(),
-            );
-            safe = LLVMBuildAnd(
-                gb,
-                safe,
-                LLVMBuildAnd(gb, gt, far, c"dwok".as_ptr()),
-                c"dws".as_ptr(),
-            );
-        }
-        if !r_addrs.is_empty() && !w_addrs.is_empty() {
-            let mut min_r = r_addrs[0].0;
-            let mut max_r = r_addrs[0].0;
-            for &(r, _) in &r_addrs[1..] {
-                let lt =
-                    LLVMBuildICmp(gb, LLVMIntPredicate::LLVMIntULT, r, min_r, c"drlt".as_ptr());
-                min_r = LLVMBuildSelect(gb, lt, r, min_r, c"drmin".as_ptr());
-                let gt =
-                    LLVMBuildICmp(gb, LLVMIntPredicate::LLVMIntUGT, r, max_r, c"drgt".as_ptr());
-                max_r = LLVMBuildSelect(gb, gt, r, max_r, c"drmax".as_ptr());
-            }
-            let first_w = w_addrs[0].0;
-            let last_w = w_addrs[w_addrs.len() - 1].0;
-            let r_before = LLVMBuildAnd(
-                gb,
-                LLVMBuildICmp(
-                    gb,
-                    LLVMIntPredicate::LLVMIntUGT,
-                    first_w,
-                    max_r,
-                    c"dbgt".as_ptr(),
-                ),
-                LLVMBuildICmp(
-                    gb,
-                    LLVMIntPredicate::LLVMIntUGE,
-                    LLVMBuildSub(gb, first_w, max_r, c"dbgap".as_ptr()),
-                    extent,
-                    c"dbfar".as_ptr(),
-                ),
-                c"drbef".as_ptr(),
-            );
-            let r_after = LLVMBuildAnd(
-                gb,
-                LLVMBuildICmp(
-                    gb,
-                    LLVMIntPredicate::LLVMIntUGT,
-                    min_r,
-                    last_w,
-                    c"dagt".as_ptr(),
-                ),
-                LLVMBuildICmp(
-                    gb,
-                    LLVMIntPredicate::LLVMIntUGE,
-                    LLVMBuildSub(gb, min_r, last_w, c"dagap".as_ptr()),
-                    extent,
-                    c"dafar".as_ptr(),
-                ),
-                c"draft".as_ptr(),
-            );
-            let r_ok = LLVMBuildOr(gb, r_before, r_after, c"drok".as_ptr());
-            safe = LLVMBuildAnd(gb, safe, r_ok, c"dparok".as_ptr());
-        }
-    }
-    safe
 }
 
 /// Attempt chunked SCC loop distribution on `lp`. Returns `(distributed, need_scalarize)`.
@@ -1840,25 +923,91 @@ unsafe fn distribute_loop(
         if st.is_cyclic {
             return false;
         }
-        // If an acyclic stage already executes full-width native SIMD vector
-        // math along a voice/harmonic axis (e.g. `<8 x float>` `sin` in
-        // `additive64`), exploding its vector inputs into scalar buffers to
-        // re-vectorize along the sample axis only adds transpose traffic
-        // without increasing SIMD width.
+        // If every expensive math op in an acyclic stage already executes at
+        // full native SIMD width along a voice/harmonic axis — either already
+        // packed as `<W x T>` (`W >= native_vec_lanes`) or as `>= native_vec_lanes`
+        // scalar calls to the same math function with `reassoc` enabled so
+        // Stage 3 `SLPVectorizer` packs them in-register — exploding inputs into
+        // scalar stack buffers (`dist.buf.*`) only adds L1 transpose traffic
+        // without increasing SIMD width. In `--strict-math`, `reassoc` is off
+        // so horizontal SLP cannot pack voice reductions and time-axis loop
+        // distribution remains profitable.
         let native_vec_lanes = tuning.native_f32_lanes().max(4);
-        let already_wide_vec_math = st.nodes.iter().any(|&u| {
+        let mut has_wide_vec_math = false;
+        let mut has_narrow_vec_math = false;
+        let mut scalar_math_groups: HashMap<LLVMValueRef, (u32, bool)> = HashMap::new();
+        for &u in &st.nodes {
             let inst = nodes[u];
             if !inst_is_expensive_math(inst, lp) {
-                return false;
+                continue;
             }
             let ty = LLVMTypeOf(inst);
-            LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMVectorTypeKind
+            if LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMVectorTypeKind
                 && LLVMGetVectorSize(ty) >= native_vec_lanes
-        });
+            {
+                has_wide_vec_math = true;
+            } else if LLVMGetInstructionOpcode(inst) == LLVMOpcode::LLVMCall
+                && LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMFloatTypeKind
+            {
+                let callee = LLVMGetCalledValue(inst);
+                let reassoc = (LLVMGetFastMathFlags(inst) & LLVMFastMathAllowReassoc) != 0;
+                let entry = scalar_math_groups.entry(callee).or_insert((0, true));
+                entry.0 += 1;
+                entry.1 &= reassoc;
+            } else {
+                has_narrow_vec_math = true;
+            }
+        }
+        let all_scalar_math_slp_full_width = !scalar_math_groups.is_empty()
+            && scalar_math_groups
+                .values()
+                .all(|&(count, reassoc)| reassoc && count >= native_vec_lanes);
+        if !has_narrow_vec_math
+            && ((has_wide_vec_math && scalar_math_groups.is_empty())
+                || all_scalar_math_slp_full_width)
+        {
+            return false;
+        }
+        let already_wide_vec_math = has_wide_vec_math;
         if !tuning.has_simd()
             || (st.expensive_math_ops == 0 && st.fp_ops < tuning.loop_dist_min_acyclic_fp_ops())
         {
             return false;
+        }
+        // Reject cheap non-transcendental stages that perform dynamic-index gather
+        // loads (e.g. 2-tap wavetable interpolation): on x86-64 SSE2/AVX2 tiny
+        // gathers scalarize into extract/load/insert overhead, and on ARM64 NEON
+        // `LoopVectorize` leaves them scalar. Heavy multi-tap fractional delay
+        // stages (>= 4 gathers with >= 16 FP ALU/rounding ops, e.g. dual-window
+        // pitch shifters on hardware-rounding SIMD targets) still amortize
+        // distribution cleanly.
+        if st.expensive_math_ops == 0 {
+            let dynamic_gather_count = st
+                .nodes
+                .iter()
+                .filter(|&&u| {
+                    let inst = nodes[u];
+                    if LLVMGetInstructionOpcode(inst) != LLVMOpcode::LLVMLoad {
+                        return false;
+                    }
+                    if matches!(
+                        mem_info.get(&u),
+                        Some((MemAccess::AudioInput { .. }, false))
+                    ) {
+                        return false;
+                    }
+                    let ptr = LLVMGetOperand(inst, 0);
+                    is_defined_in_loop(ptr, &lp.block_set)
+                        && constant_state_offset(ptr, state_param).is_none()
+                })
+                .count();
+            let heavy_multitap_simd = tuning.has_hw_round()
+                && tuning.native_f32_lanes() >= 8
+                && dynamic_gather_count >= 4
+                && st.fp_ops >= 16;
+            if dynamic_gather_count > 0 && !heavy_multitap_simd {
+                return false;
+            }
         }
         let in_set: HashSet<usize> = st.nodes.iter().copied().collect();
         let mut ext_in: HashSet<usize> = HashSet::new();
@@ -2086,7 +1235,7 @@ unsafe fn distribute_loop(
         if is_passthrough_fp_hop
             && !is_unpack_or_cast
             && !is_cheap_alu
-            && !(in_loop_ops == 1 && all_in_loop_ops_earlier)
+            && !(in_loop_ops <= 1 && all_in_loop_ops_earlier)
         {
             continue;
         }
@@ -2205,12 +1354,23 @@ unsafe fn distribute_loop(
             .filter(|st| stage_is_worth_simd(st))
             .map(|st| st.fp_ops + st.expensive_math_ops * 12)
             .sum();
-        // Under strict FP (`!AllowReassoc`), a tiny cheap acyclic stage
-        // (`<= 14` ALU ops, no expensive math) feeding a low-pressure scalar
-        // recurrence (`<= 4` states) executes for free inside the recurrence's
-        // serial latency shadow; splitting it only adds stack-buffer traffic.
-        // Under `--fast-math`, `recurrence_reassoc` breaks the recurrence via
-        // Estrin lookahead so splitting remains profitable.
+        // A tiny cheap acyclic stage (`<= 14` ALU ops, no expensive math)
+        // paired with a low-pressure cyclic stage (`<= 4` states) executes for
+        // free inside the cyclic stage's latency shadow; splitting it only adds
+        // stack-buffer traffic unless every cyclic stage is a pure FP affine
+        // recurrence (no state/local ring-buffer traffic — linear audio I/O is
+        // fine) with `reassoc` that `recurrence_reassoc` can break via Estrin
+        // lookahead.
+        let cyclic_has_mem = final_stages.iter().filter(|st| st.is_cyclic).any(|st| {
+            st.nodes.iter().any(|&u| {
+                mem_info.get(&u).is_some_and(|&(acc, _)| {
+                    !matches!(
+                        acc,
+                        MemAccess::AudioInput { .. } | MemAccess::AudioOutput { .. }
+                    )
+                })
+            })
+        });
         if !has_expensive_simd_math && simd_work <= 14 && total_state_pressure <= 4 {
             let cyclic_has_reassoc = final_stages.iter().filter(|st| st.is_cyclic).any(|st| {
                 st.nodes.iter().any(|&u| {
@@ -2221,9 +1381,15 @@ unsafe fn distribute_loop(
                     ) && (LLVMGetFastMathFlags(inst) & LLVMFastMathAllowReassoc) != 0
                 })
             });
-            if !cyclic_has_reassoc {
+            if cyclic_has_mem || !cyclic_has_reassoc {
                 return Ok((false, false));
             }
+        }
+        // When a cyclic stage accesses memory (e.g. a fractional delay ring
+        // buffer) and there is no expensive SIMD math, require enough SIMD ALU
+        // work to pay for inter-stage stack-buffer round-trips.
+        if cyclic_has_mem && !has_expensive_simd_math && simd_work < 3 * total_lane_bufs {
+            return Ok((false, false));
         }
         let min_ratio = if has_expensive_simd_math { 2 } else { 3 };
         if total_lane_bufs > 24
@@ -2285,7 +1451,23 @@ unsafe fn distribute_loop(
         .iter()
         .chain(audio_reads_info.iter())
         .any(|&(_, _, off)| off.is_some());
+    // When every audio port shares the exact same invariant frame offset and
+    // element byte stride (e.g. `onda_process.segmented` indexing `base[start + i]`),
+    // `(base_a + off * eb) - (base_b + off * eb) == base_a - base_b`, so the
+    // base-pointer disjointness guard in `AudioAliasGuardPlan` remains exact.
+    let first_audio = audio_writes_info
+        .iter()
+        .chain(audio_reads_info.iter())
+        .next()
+        .copied();
+    let uniform_offset_and_width = first_audio.is_some_and(|(_, eb0, off0)| {
+        audio_writes_info
+            .iter()
+            .chain(audio_reads_info.iter())
+            .all(|&(_, eb, off)| eb == eb0 && off == off0)
+    });
     if any_audio_offset
+        && !uniform_offset_and_width
         && !audio_writes_info.is_empty()
         && (audio_writes_info.len() >= 2 || !audio_reads_info.is_empty())
     {
@@ -2302,20 +1484,40 @@ unsafe fn distribute_loop(
     };
     // Always guard multiple audio writes regardless of `has_simd_stage`: splitting
     // two scalar writes into separate stages changes partial-overlap semantics (`out2 = out1 + 1`).
+    // Also require at least `min_dist_trips` runtime iterations so tiny sub-block
+    // segments (`frames = 4, 8`) skip chunked scratch-buffer setup and run the
+    // original fused scalar loop directly.
+    let min_dist_trips: u64 = 16;
+    if iv.const_trip_count().is_some_and(|n| n < min_dist_trips) {
+        return Ok((false, false));
+    }
     let need_audio_guard = audio_guard.needs_guard();
-    let need_trip_guard = !iv.is_proven_positive();
+    let need_trip_guard = !iv.is_proven_at_least(min_dist_trips);
     let need_guard = need_audio_guard || need_trip_guard;
     let chunk_size = tuning.chunk_size();
 
-    // 7. Pre-validate total lane buffer count before mutating `entry_bb`, then
-    //    allocate `[chunk_size x elem_T]` 32-byte aligned buffers in entry block.
-    //    Vector values `<W x T>` that touch an acyclic SIMD stage are split into
-    //    `W` scalar lane buffers so outer sample-axis `LoopVectorize` never sees
-    //    `<W x T>` loads/stores; cyclic-to-cyclic vector edges stay native
-    //    `[chunk_size x <W x T>]` for single-instruction `vmovaps` traffic.
-    let mut buffer_specs: Vec<(usize, LLVMTypeRef, LLVMTypeRef, usize)> =
-        Vec::with_capacity(buffered_nodes.len());
+    // 7. Pre-validate total lane buffer count and stack byte budget before
+    //    mutating `entry_bb`, then allocate aligned `[chunk_size x elem_T]`
+    //    buffers in entry block. Vector values `<W x T>` that touch an acyclic
+    //    SIMD stage are split into `W` scalar lane buffers so outer sample-axis
+    //    `LoopVectorize` never sees `<W x T>` loads/stores; cyclic-to-cyclic
+    //    vector edges stay native `[chunk_size x <W x T>]` for single-instruction
+    //    `vmovaps` traffic while staying within Onda's real-time stack budget.
+    const MAX_DIST_STACK_BYTES: u64 = 32 * 1024;
+    struct BufferSpec {
+        u_idx: usize,
+        val_ty: LLVMTypeRef,
+        buf_elem_ty: LLVMTypeRef,
+        arr_ty: LLVMTypeRef,
+        lanes: usize,
+        arr_bytes: u64,
+        alloca_align: u32,
+        access_align: u32,
+    }
+    let dl = llvm_sys::target::LLVMGetModuleDataLayout(module);
+    let mut buffer_specs: Vec<BufferSpec> = Vec::with_capacity(buffered_nodes.len());
     let mut total_lane_buffers = 0usize;
+    let mut total_stack_bytes = 0u64;
     for &u_idx in &buffered_nodes {
         let val_ty = LLVMTypeOf(nodes[u_idx]);
         let touches_acyclic = !final_stages[node_stage[u_idx]].is_cyclic
@@ -2336,22 +1538,83 @@ unsafe fn distribute_loop(
         if total_lane_buffers > max_buffer_edges {
             return Ok((false, false));
         }
-        buffer_specs.push((u_idx, val_ty, buf_elem_ty, lanes));
+        let arr_ty = LLVMArrayType2(buf_elem_ty, chunk_size);
+        let Some(elem_abi_size) = abi_byte_size(dl, buf_elem_ty).filter(|&sz| sz > 0) else {
+            return Ok((false, false));
+        };
+        let Some(arr_bytes) = abi_byte_size(dl, arr_ty) else {
+            return Ok((false, false));
+        };
+        let Some(next_stack_bytes) = arr_bytes
+            .checked_mul(lanes as u64)
+            .and_then(|b| total_stack_bytes.checked_add(b))
+        else {
+            return Ok((false, false));
+        };
+        if next_stack_bytes > MAX_DIST_STACK_BYTES {
+            return Ok((false, false));
+        }
+        total_stack_bytes = next_stack_bytes;
+        let elem_abi_align = abi_alignment(dl, buf_elem_ty).unwrap_or(1).max(1);
+        // Align the alloca to at least both `chunk_buffer_align()` and the element's
+        // DataLayout ABI alignment, and derive the exact per-element load/store
+        // alignment as the greatest power-of-two dividing both `alloca_align` and
+        // `elem_abi_size` (never over-aligned and always a power of two).
+        let alloca_align = tuning.chunk_buffer_align().max(elem_abi_align);
+        let stride_align = 1u32
+            .checked_shl(elem_abi_size.trailing_zeros())
+            .unwrap_or(1u32 << 31);
+        let access_align = alloca_align.min(stride_align).max(1);
+        buffer_specs.push(BufferSpec {
+            u_idx,
+            val_ty,
+            buf_elem_ty,
+            arr_ty,
+            lanes,
+            arr_bytes,
+            alloca_align,
+            access_align,
+        });
     }
     let entry_bb = LLVMGetEntryBasicBlock(function);
     let entry_b = LLVMCreateBuilderInContext(context);
     LLVMPositionBuilderBefore(entry_b, LLVMGetFirstInstruction(entry_bb));
-    type LaneBuffer = (LLVMValueRef, LLVMTypeRef, LLVMTypeRef);
+    type LaneBuffer = (LLVMValueRef, LLVMTypeRef, LLVMTypeRef, u32);
     let mut buf_allocas: HashMap<usize, (LLVMTypeRef, Vec<LaneBuffer>)> = HashMap::new();
-    for (bi, (u_idx, val_ty, buf_elem_ty, lanes)) in buffer_specs.into_iter().enumerate() {
-        let arr_ty = LLVMArrayType2(buf_elem_ty, chunk_size);
+    let mut stage_buf_starts: Vec<Vec<(LLVMValueRef, u64)>> = vec![Vec::new(); final_stages.len()];
+    let mut stage_buf_ends: Vec<Vec<(LLVMValueRef, u64)>> = vec![Vec::new(); final_stages.len()];
+    for (
+        bi,
+        BufferSpec {
+            u_idx,
+            val_ty,
+            buf_elem_ty,
+            arr_ty,
+            lanes,
+            arr_bytes,
+            alloca_align,
+            access_align,
+        },
+    ) in buffer_specs.into_iter().enumerate()
+    {
+        let prod_si = node_stage[u_idx];
+        let last_use_si = stage_reads
+            .iter()
+            .enumerate()
+            .filter(|(_, reads)| reads.contains(&u_idx))
+            .map(|(si, _)| si)
+            .max()
+            .unwrap_or(prod_si)
+            .max(prod_si);
         let mut lane_bufs = Vec::with_capacity(lanes);
         for lane in 0..lanes {
             let cname = CString::new(format!("dist.buf.{bi}.{lane}"))
                 .unwrap_or_else(|_| CString::default());
             let alloca = LLVMBuildAlloca(entry_b, arr_ty, cname.as_ptr());
-            LLVMSetAlignment(alloca, tuning.chunk_buffer_align());
-            lane_bufs.push((alloca, arr_ty, buf_elem_ty));
+            LLVMSetAlignment(alloca, alloca_align);
+            stage_buf_starts[prod_si].push((alloca, arr_bytes));
+            stage_buf_ends[last_use_si].push((alloca, arr_bytes));
+            lane_bufs.push((alloca, arr_ty, buf_elem_ty, access_align));
         }
         buf_allocas.insert(u_idx, (val_ty, lane_bufs));
     }
@@ -2387,7 +1650,7 @@ unsafe fn distribute_loop(
         let gb = LLVMCreateBuilderInContext(context);
         LLVMPositionBuilderAtEnd(gb, gbb);
         let mut safe = if need_trip_guard {
-            iv.build_positive_trip_guard(gb)
+            iv.build_min_trip_guard(gb, min_dist_trips)
         } else {
             LLVMConstInt(LLVMInt1TypeInContext(context), 1, 0)
         };
@@ -2398,10 +1661,11 @@ unsafe fn distribute_loop(
                 ag
             };
         }
+        let exit_gbb = LLVMGetInsertBlock(gb);
         let br = LLVMBuildCondBr(gb, safe, chunk_pre, lp.header);
         mark_likely_branch(context, br);
         LLVMDisposeBuilder(gb);
-        Some(gbb)
+        Some(exit_gbb)
     } else {
         redirect_terminator_target(lp.preheader, lp.header, chunk_pre);
         None
@@ -2448,6 +1712,9 @@ unsafe fn distribute_loop(
         );
         LLVMBuildSelect(b, gt, c_chunk, rem, c"chunk.len".as_ptr())
     };
+    for &(alloca, bytes) in &stage_buf_starts[0] {
+        emit_lifetime_marker(context, module, b, alloca, bytes, true);
+    }
     LLVMBuildBr(b, stage_bbs[0].0);
 
     // Track chunk-end values for `outer_phis` and live-out instructions.
@@ -2560,18 +1827,17 @@ unsafe fn distribute_loop(
         for &u in &stage_reads[si] {
             let (val_ty, ref lane_bufs) = buf_allocas[&u];
             if lane_bufs.len() == 1 {
-                let (alloca, arr_ty, elem_ty) = lane_bufs[0];
+                let (alloca, arr_ty, elem_ty, access_align) = lane_bufs[0];
                 let mut idxs = [zero_i64, k_idx64];
                 let ptr =
                     LLVMBuildInBoundsGEP2(b, arr_ty, alloca, idxs.as_mut_ptr(), 2, c"blp".as_ptr());
                 let loaded = LLVMBuildLoad2(b, elem_ty, ptr, c"bl".as_ptr());
-                if let Some(sz) = scalar_or_vec_byte_size(elem_ty) {
-                    LLVMSetAlignment(loaded, (sz as u32).max(1));
-                }
+                LLVMSetAlignment(loaded, access_align);
                 stage_val_map.insert(nodes[u], loaded);
             } else {
                 let mut vec_val = LLVMGetPoison(val_ty);
-                for (lane, &(alloca, arr_ty, elem_ty)) in lane_bufs.iter().enumerate() {
+                for (lane, &(alloca, arr_ty, elem_ty, access_align)) in lane_bufs.iter().enumerate()
+                {
                     let mut idxs = [zero_i64, k_idx64];
                     let ptr = LLVMBuildInBoundsGEP2(
                         b,
@@ -2582,9 +1848,7 @@ unsafe fn distribute_loop(
                         c"blp".as_ptr(),
                     );
                     let loaded = LLVMBuildLoad2(b, elem_ty, ptr, c"bl".as_ptr());
-                    if let Some(sz) = scalar_or_vec_byte_size(elem_ty) {
-                        LLVMSetAlignment(loaded, (sz as u32).max(1));
-                    }
+                    LLVMSetAlignment(loaded, access_align);
                     vec_val = LLVMBuildInsertElement(
                         b,
                         vec_val,
@@ -2639,16 +1903,16 @@ unsafe fn distribute_loop(
             let (_, ref lane_bufs) = buf_allocas[&u];
             let val = stage_val_map.get(&nodes[u]).copied().unwrap_or(nodes[u]);
             if lane_bufs.len() == 1 {
-                let (alloca, arr_ty, elem_ty) = lane_bufs[0];
+                let (alloca, arr_ty, _elem_ty, access_align) = lane_bufs[0];
                 let mut idxs = [zero_i64, k_idx64];
                 let ptr =
                     LLVMBuildInBoundsGEP2(b, arr_ty, alloca, idxs.as_mut_ptr(), 2, c"bsp".as_ptr());
                 let st_inst = LLVMBuildStore(b, val, ptr);
-                if let Some(sz) = scalar_or_vec_byte_size(elem_ty) {
-                    LLVMSetAlignment(st_inst, (sz as u32).max(1));
-                }
+                LLVMSetAlignment(st_inst, access_align);
             } else {
-                for (lane, &(alloca, arr_ty, elem_ty)) in lane_bufs.iter().enumerate() {
+                for (lane, &(alloca, arr_ty, _elem_ty, access_align)) in
+                    lane_bufs.iter().enumerate()
+                {
                     let elem = LLVMBuildExtractElement(
                         b,
                         val,
@@ -2665,9 +1929,7 @@ unsafe fn distribute_loop(
                         c"bsp".as_ptr(),
                     );
                     let st_inst = LLVMBuildStore(b, elem, ptr);
-                    if let Some(sz) = scalar_or_vec_byte_size(elem_ty) {
-                        LLVMSetAlignment(st_inst, (sz as u32).max(1));
-                    }
+                    LLVMSetAlignment(st_inst, access_align);
                 }
             }
         }
@@ -2697,15 +1959,28 @@ unsafe fn distribute_loop(
 
         // Annotate acyclic stages with `llvm.loop.parallel_accesses` so Stage 2/3
         // `LoopVectorize` widens them cleanly with zero runtime alias checks.
-        // For stages with VFABI scalar math calls (`sinf`/`cosf`/`expf`/etc.),
-        // supply the target's native SLEEF lane width so LLVM's conservative
-        // opaque-call cost model does not reject profitable vector math.
+        // For stages with VFABI scalar math calls (`sinf`/`cosf`/`expf`/`exp2f`
+        // and `f64` equivalents), supply the target's native SLEEF lane width
+        // capped to the widest FP precision in the stage (`f64` halves `f32`
+        // lanes so mixed `f32`+`f64` stages emit `Sleef_*d4` + `Sleef_*f4`
+        // instead of scalarizing `@llvm.*.v8f64`).
         if !st.is_cyclic {
             expand_vector_reductions_in_block(context, s_body);
             let mut has_vfabi_math = false;
+            let mut has_f64_ops = false;
             let mut scan = LLVMGetFirstInstruction(s_body);
             while !scan.is_null() {
-                if LLVMGetInstructionOpcode(scan) == LLVMOpcode::LLVMCall {
+                let op = LLVMGetInstructionOpcode(scan);
+                let ty = LLVMTypeOf(scan);
+                let elem_ty = if LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMVectorTypeKind {
+                    LLVMGetElementType(ty)
+                } else {
+                    ty
+                };
+                if LLVMGetTypeKind(elem_ty) == LLVMTypeKind::LLVMDoubleTypeKind {
+                    has_f64_ops = true;
+                }
+                if op == LLVMOpcode::LLVMCall {
                     let cname = fn_name(LLVMGetCalledValue(scan));
                     if matches!(
                         cname.as_str(),
@@ -2716,16 +1991,31 @@ unsafe fn distribute_loop(
                             | "atanf"
                             | "atan2f"
                             | "expf"
+                            | "exp2f"
                             | "logf"
                             | "powf"
                     ) {
                         has_vfabi_math = true;
-                        break;
+                    } else if matches!(
+                        cname.as_str(),
+                        "sin"
+                            | "cos"
+                            | "tan"
+                            | "tanh"
+                            | "atan"
+                            | "atan2"
+                            | "exp"
+                            | "exp2"
+                            | "log"
+                            | "pow"
+                    ) {
+                        has_vfabi_math = true;
+                        has_f64_ops = true;
                     }
                 }
                 scan = LLVMGetNextInstruction(scan);
             }
-            let parallel = match (has_vfabi_math, tuning.vfabi_f32_lanes()) {
+            let parallel = match (has_vfabi_math, tuning.vfabi_lanes(has_f64_ops)) {
                 (true, Some(w)) => ParallelLoop::with_vector_width(context, w)?,
                 _ => ParallelLoop::new(context)?,
             };
@@ -2790,7 +2080,7 @@ unsafe fn distribute_loop(
                 for u in stage_liveouts {
                     let (val_ty, ref lane_bufs) = buf_allocas[&u];
                     if lane_bufs.len() == 1 {
-                        let (alloca, arr_ty, elem_ty) = lane_bufs[0];
+                        let (alloca, arr_ty, elem_ty, access_align) = lane_bufs[0];
                         let mut idxs = [zero_i64, last_k64];
                         let ptr = LLVMBuildInBoundsGEP2(
                             b,
@@ -2801,10 +2091,13 @@ unsafe fn distribute_loop(
                             c"lop".as_ptr(),
                         );
                         let val = LLVMBuildLoad2(b, elem_ty, ptr, c"lov".as_ptr());
+                        LLVMSetAlignment(val, access_align);
                         chunk_exit_vals.insert(nodes[u], val);
                     } else {
                         let mut vec_val = LLVMGetPoison(val_ty);
-                        for (lane, &(alloca, arr_ty, elem_ty)) in lane_bufs.iter().enumerate() {
+                        for (lane, &(alloca, arr_ty, elem_ty, access_align)) in
+                            lane_bufs.iter().enumerate()
+                        {
                             let mut idxs = [zero_i64, last_k64];
                             let ptr = LLVMBuildInBoundsGEP2(
                                 b,
@@ -2815,6 +2108,7 @@ unsafe fn distribute_loop(
                                 c"lop".as_ptr(),
                             );
                             let el = LLVMBuildLoad2(b, elem_ty, ptr, c"lov".as_ptr());
+                            LLVMSetAlignment(el, access_align);
                             vec_val = LLVMBuildInsertElement(
                                 b,
                                 vec_val,
@@ -2829,7 +2123,13 @@ unsafe fn distribute_loop(
             }
         }
 
+        for &(alloca, bytes) in &stage_buf_ends[si] {
+            emit_lifetime_marker(context, module, b, alloca, bytes, false);
+        }
         if si + 1 < final_stages.len() {
+            for &(alloca, bytes) in &stage_buf_starts[si + 1] {
+                emit_lifetime_marker(context, module, b, alloca, bytes, true);
+            }
             LLVMBuildBr(b, stage_bbs[si + 1].0);
         }
     }
@@ -2852,7 +2152,11 @@ unsafe fn distribute_loop(
         iv.end,
         c"chunk.done".as_ptr(),
     );
-    LLVMBuildCondBr(b, chunk_done, lp.exit, chunk_header);
+    let chunk_br = LLVMBuildCondBr(b, chunk_done, lp.exit, chunk_header);
+    // Prevent LLVM `LoopUnroll` from full-unrolling the outer 64-sample chunk
+    // loop (e.g. 8x unroll of `512 / 64` on AVX-512 `sine.onda`), which bloats
+    // code size and spills across repeated vector math calls.
+    super::loop_cost::add_loop_metadata_tag(context, chunk_br, "llvm.loop.unroll.disable");
     LLVMDisposeBuilder(b);
 
     // 9. Wire `lp.exit`.
@@ -3031,638 +2335,4 @@ pub(super) unsafe fn distribute_sample_loops(
     }
 
     Ok(changed_any)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn build_audio_disjoint_guard_forbids_equal_pointers_for_mixed_element_widths() {
-        unsafe {
-            let ctx = LLVMContextCreate();
-            let module = LLVMModuleCreateWithNameInContext(c"disjoint_guard_test".as_ptr(), ctx);
-            let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
-            let i1_ty = LLVMInt1TypeInContext(ctx);
-            let mut params = [ptr_ty, ptr_ty];
-            let fn_ty = LLVMFunctionType(i1_ty, params.as_mut_ptr(), 2, 0);
-
-            let check_has_eq = |w_eb: u64, r_eb: u64, name: &std::ffi::CStr| -> bool {
-                let func = LLVMAddFunction(module, name.as_ptr(), fn_ty);
-                let entry = LLVMAppendBasicBlockInContext(ctx, func, c"entry".as_ptr());
-                let b = LLVMCreateBuilderInContext(ctx);
-                LLVMPositionBuilderAtEnd(b, entry);
-                let w = LLVMGetParam(func, 0);
-                let r = LLVMGetParam(func, 1);
-                let guard =
-                    build_audio_disjoint_guard(ctx, module, b, &[(w, w_eb)], &[(r, r_eb)], 256);
-                LLVMBuildRet(b, guard);
-                LLVMDisposeBuilder(b);
-
-                let mut found_eq = false;
-                let mut cur = LLVMGetFirstInstruction(entry);
-                while !cur.is_null() {
-                    if LLVMGetInstructionOpcode(cur) == LLVMOpcode::LLVMICmp
-                        && LLVMGetICmpPredicate(cur) == LLVMIntPredicate::LLVMIntEQ
-                    {
-                        found_eq = true;
-                        break;
-                    }
-                    cur = LLVMGetNextInstruction(cur);
-                }
-                found_eq
-            };
-
-            assert!(
-                check_has_eq(4, 4, c"same_width"),
-                "matching element widths (4B vs 4B) should allow in-place w == r"
-            );
-            assert!(
-                !check_has_eq(8, 4, c"mixed_width"),
-                "mixed element widths (8B vs 4B) must forbid in-place w == r"
-            );
-
-            LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
-        }
-    }
-
-    #[test]
-    fn audio_alias_guard_plan_enforces_mixed_width_and_window_invariants() {
-        unsafe {
-            let ctx = LLVMContextCreate();
-            let module = LLVMModuleCreateWithNameInContext(c"guard_plan_test".as_ptr(), ctx);
-            let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
-            let i64_ty = LLVMInt64TypeInContext(ctx);
-            let i1_ty = LLVMInt1TypeInContext(ctx);
-            let mut params = [ptr_ty, ptr_ty, i64_ty];
-            let fn_ty = LLVMFunctionType(i1_ty, params.as_mut_ptr(), 3, 0);
-            let func = LLVMAddFunction(module, c"plan_check".as_ptr(), fn_ty);
-            let entry = LLVMAppendBasicBlockInContext(ctx, func, c"entry".as_ptr());
-            let b = LLVMCreateBuilderInContext(ctx);
-            LLVMPositionBuilderAtEnd(b, entry);
-
-            let w = LLVMGetParam(func, 0);
-            let r = LLVMGetParam(func, 1);
-            let end = LLVMGetParam(func, 2);
-            let make_iv = |init_val: u64| CanonicalIv {
-                phi: std::ptr::null_mut(),
-                ty: i64_ty,
-                init: LLVMConstInt(i64_ty, init_val, 0),
-                back: std::ptr::null_mut(),
-                end,
-                latch_cmp: std::ptr::null_mut(),
-                latch_br: std::ptr::null_mut(),
-                latch_kind: CanonicalLatchKind::Signed,
-            };
-
-            let iv_zero = make_iv(0);
-            let iv_one = make_iv(1);
-
-            // 1. Same base with mismatched element widths must be rejected.
-            assert!(
-                AudioAliasGuardPlan::new(&[(w, 8)], &[(w, 4)], &iv_zero, None).is_none(),
-                "same-base mixed widths must be rejected"
-            );
-            // 2. Mixed widths with nonzero `iv.init` must be rejected.
-            assert!(
-                AudioAliasGuardPlan::new(&[(w, 8)], &[(r, 4)], &iv_one, Some(8)).is_none(),
-                "mixed widths with nonzero iv.init must be rejected"
-            );
-            // 3. Mixed widths with `window_elems = Some(8)` must drop window extent
-            //    and emit a full trip-count extent guard (`mul trip, max_elem_bytes`).
-            let mixed_plan = AudioAliasGuardPlan::new(&[(w, 8)], &[(r, 4)], &iv_zero, Some(8))
-                .expect("mixed widths with iv.init == 0 should produce a trip-extent plan");
-            assert!(
-                mixed_plan.window_elems.is_none(),
-                "mixed widths must not keep a fixed window extent"
-            );
-            let mixed_guard = mixed_plan
-                .emit(ctx, module, b, &iv_zero)
-                .expect("distinct w/r must emit guard");
-            // 4. Homogeneous widths keep the fixed window extent (`8 * 4 = 32`).
-            let same_plan = AudioAliasGuardPlan::new(&[(w, 4)], &[(r, 4)], &iv_zero, Some(8))
-                .expect("homogeneous widths should keep window extent");
-            assert_eq!(same_plan.window_elems, Some(8));
-            let same_guard = same_plan
-                .emit(ctx, module, b, &iv_zero)
-                .expect("distinct homogeneous w/r must emit guard");
-            // 5. Same base + same width needs no guard.
-            let inplace_plan = AudioAliasGuardPlan::new(&[(w, 4)], &[(w, 4)], &iv_zero, None)
-                .expect("same-base same-width should be accepted");
-            assert!(!inplace_plan.needs_guard());
-            assert!(inplace_plan.emit(ctx, module, b, &iv_zero).is_none());
-
-            let both = LLVMBuildAnd(b, mixed_guard, same_guard, c"both".as_ptr());
-            LLVMBuildRet(b, both);
-            LLVMDisposeBuilder(b);
-
-            // Confirm the trip-count multiply (`mul i64 %end, 8`) was emitted for `mixed_plan`.
-            let mut saw_trip_mul_8 = false;
-            let mut cur = LLVMGetFirstInstruction(entry);
-            while !cur.is_null() {
-                if LLVMGetInstructionOpcode(cur) == LLVMOpcode::LLVMMul
-                    && LLVMGetOperand(cur, 0) == end
-                    && !LLVMIsAConstantInt(LLVMGetOperand(cur, 1)).is_null()
-                    && LLVMConstIntGetZExtValue(LLVMGetOperand(cur, 1)) == 8
-                {
-                    saw_trip_mul_8 = true;
-                    break;
-                }
-                cur = LLVMGetNextInstruction(cur);
-            }
-            assert!(
-                saw_trip_mul_8,
-                "mixed-width window plan must fall back to full trip-count extent"
-            );
-
-            LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
-        }
-    }
-
-    #[test]
-    fn canonical_iv_build_iv_add_only_emits_nsw_for_signed_latch() {
-        use llvm_sys::core::{LLVMDisposeMessage, LLVMPrintValueToString};
-
-        unsafe {
-            let ctx = LLVMContextCreate();
-            let module = LLVMModuleCreateWithNameInContext(c"iv_add_test".as_ptr(), ctx);
-            let i32_ty = LLVMInt32TypeInContext(ctx);
-            let mut params = [i32_ty, i32_ty];
-            let fn_ty = LLVMFunctionType(i32_ty, params.as_mut_ptr(), 2, 0);
-            let func = LLVMAddFunction(module, c"iv_add_check".as_ptr(), fn_ty);
-            let entry = LLVMAppendBasicBlockInContext(ctx, func, c"entry".as_ptr());
-            let b = LLVMCreateBuilderInContext(ctx);
-            LLVMPositionBuilderAtEnd(b, entry);
-
-            let a = LLVMGetParam(func, 0);
-            let step = LLVMGetParam(func, 1);
-            let mk = |latch_kind: CanonicalLatchKind| CanonicalIv {
-                phi: std::ptr::null_mut(),
-                ty: i32_ty,
-                init: a,
-                back: std::ptr::null_mut(),
-                end: step,
-                latch_cmp: std::ptr::null_mut(),
-                latch_br: std::ptr::null_mut(),
-                latch_kind,
-            };
-
-            let s = mk(CanonicalLatchKind::Signed).build_iv_add(b, a, step, c"iv.signed");
-            let u = mk(CanonicalLatchKind::Unsigned).build_iv_add(b, s, step, c"iv.unsigned");
-            let e = mk(CanonicalLatchKind::Eq).build_iv_add(b, u, step, c"iv.eq");
-            LLVMBuildRet(b, e);
-            LLVMDisposeBuilder(b);
-
-            let ir_ptr = LLVMPrintValueToString(func);
-            let ir = std::ffi::CStr::from_ptr(ir_ptr)
-                .to_string_lossy()
-                .into_owned();
-            LLVMDisposeMessage(ir_ptr);
-
-            assert!(
-                ir.contains("%iv.signed = add nsw i32"),
-                "Signed latch should preserve `add nsw`:\n{ir}"
-            );
-            assert!(
-                ir.contains("%iv.unsigned = add i32"),
-                "Unsigned latch must emit wrapping `add` without `nsw`:\n{ir}"
-            );
-            assert!(
-                ir.contains("%iv.eq = add i32"),
-                "Eq latch must emit wrapping `add` without `nsw`:\n{ir}"
-            );
-
-            LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
-        }
-    }
-
-    #[test]
-    fn unknown_select_store_blocks_local_alloca_load_rematerialization() {
-        // Regression: a store through a `select` between two local stack allocas
-        // (either hoisted to the preheader or inside the loop) must classify as
-        // `MemAccess::Unknown` (never `AudioOutput`) and must prevent
-        // `is_rematerializable_iv_expr` from rematerializing loads from either
-        // local alloca across stages.
-        unsafe {
-            let ctx = LLVMContextCreate();
-            let module = LLVMModuleCreateWithNameInContext(c"select_store_test".as_ptr(), ctx);
-            let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
-            let f32_ty = LLVMFloatTypeInContext(ctx);
-            let i1_ty = LLVMInt1TypeInContext(ctx);
-            let i64_ty = LLVMInt64TypeInContext(ctx);
-            let void_ty = LLVMVoidTypeInContext(ctx);
-            let mut fn_params = [ptr_ty, ptr_ty, ptr_ty, i1_ty, i64_ty];
-            let fn_ty = LLVMFunctionType(void_ty, fn_params.as_mut_ptr(), 5, 0);
-            let func = LLVMAddFunction(module, c"onda_process_sel_store".as_ptr(), fn_ty);
-
-            let pre = LLVMAppendBasicBlockInContext(ctx, func, c"pre".as_ptr());
-            let body = LLVMAppendBasicBlockInContext(ctx, func, c"body".as_ptr());
-            let exit = LLVMAppendBasicBlockInContext(ctx, func, c"exit".as_ptr());
-            let b = LLVMCreateBuilderInContext(ctx);
-
-            let state_p = LLVMGetParam(func, 0);
-            let param_p = LLVMGetParam(func, 1);
-            let out_p = LLVMGetParam(func, 2);
-            let cond = LLVMGetParam(func, 3);
-            let n = LLVMGetParam(func, 4);
-
-            LLVMPositionBuilderAtEnd(b, pre);
-            let arr_ty = LLVMArrayType2(f32_ty, 64);
-            let alloca_a = LLVMBuildAlloca(b, arr_ty, c"a".as_ptr());
-            let alloca_b = LLVMBuildAlloca(b, arr_ty, c"b".as_ptr());
-            // Hoisted preheader select between two local stack allocas.
-            let sel_base = LLVMBuildSelect(b, cond, alloca_a, alloca_b, c"sel.base".as_ptr());
-            LLVMBuildBr(b, body);
-
-            LLVMPositionBuilderAtEnd(b, body);
-            let iv = LLVMBuildPhi(b, i64_ty, c"iv".as_ptr());
-            let zero64 = LLVMConstInt(i64_ty, 0, 0);
-
-            // Load `a[iv]` (IV-indexed GEP rooted directly at `alloca_a`).
-            let mut a_idxs = [zero64, iv];
-            let a_gep =
-                LLVMBuildInBoundsGEP2(b, arr_ty, alloca_a, a_idxs.as_mut_ptr(), 2, c"a.p".as_ptr());
-            let a_val = LLVMBuildLoad2(b, f32_ty, a_gep, c"a.v".as_ptr());
-
-            // Store to `sel_base[iv]` — may overwrite `a[iv]`!
-            let mut s_idxs = [iv];
-            let s_gep =
-                LLVMBuildInBoundsGEP2(b, f32_ty, sel_base, s_idxs.as_mut_ptr(), 1, c"s.p".as_ptr());
-            let st_sel = LLVMBuildStore(b, LLVMConstReal(f32_ty, 2.0), s_gep);
-
-            let mut out_idxs = [iv];
-            let out_gep =
-                LLVMBuildInBoundsGEP2(b, f32_ty, out_p, out_idxs.as_mut_ptr(), 1, c"op".as_ptr());
-            LLVMBuildStore(b, a_val, out_gep);
-
-            let iv_next = LLVMBuildNSWAdd(b, iv, LLVMConstInt(i64_ty, 1, 0), c"iv.n".as_ptr());
-            let mut iv_vs = [zero64, iv_next];
-            let mut iv_bs = [pre, body];
-            LLVMAddIncoming(iv, iv_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-            let cmp = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntSLT, iv_next, n, c"c".as_ptr());
-            LLVMBuildCondBr(b, cmp, body, exit);
-
-            LLVMPositionBuilderAtEnd(b, exit);
-            LLVMBuildRetVoid(b);
-            LLVMDisposeBuilder(b);
-
-            let loops = find_innermost_loops(func);
-            assert_eq!(loops.len(), 1);
-            let lp = &loops[0];
-
-            // 1. Store through hoisted `select(cond, alloca_a, alloca_b)` must classify as Unknown.
-            let acc = classify_mem_access(st_sel, true, iv, lp, state_p, param_p);
-            assert!(
-                matches!(acc, Some(MemAccess::Unknown)),
-                "store through select of local allocas must classify as Unknown, not AudioOutput"
-            );
-
-            // 2. When `has_unknown_store` is true, `load a[iv]` must NOT be rematerializable.
-            let written = HashMap::new();
-            let remat_set = HashSet::from([a_gep]);
-            assert!(
-                !is_rematerializable_iv_expr(a_val, iv, &remat_set, &written, true, &lp.block_set),
-                "local-alloca load must not rematerialize when loop contains an Unknown store"
-            );
-
-            LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
-        }
-    }
-
-    #[test]
-    fn distribute_loop_maps_iv_back_and_rematerialized_phi_backedges_without_undef() {
-        use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyFunction};
-        use llvm_sys::core::{LLVMDisposeMessage, LLVMPrintValueToString};
-
-        // Regression:
-        // 1. An unguarded (`guard_bb == None`) distributed loop whose body uses
-        //    `iv.back` directly must remap `iv.back` into each stage rather than
-        //    leaving a reference that `erase_basic_block_safely(lp.header)` turns
-        //    into `undef`.
-        // 2. Non-IV PHIs whose backedges are `iv.phi`, `iv.back`, or a
-        //    `remat_set` expression (with no other consumer in that stage) must
-        //    pull those prerequisites into `stage_val_map` instead of leaving
-        //    dangling references to `lp.header`.
-        unsafe {
-            let ctx = LLVMContextCreate();
-            let module = LLVMModuleCreateWithNameInContext(c"dist_iv_remat_test".as_ptr(), ctx);
-            let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
-            let f32_ty = LLVMFloatTypeInContext(ctx);
-            let i64_ty = LLVMInt64TypeInContext(ctx);
-            let void_ty = LLVMVoidTypeInContext(ctx);
-
-            let mut sinf_params = [f32_ty];
-            let sinf_ty = LLVMFunctionType(f32_ty, sinf_params.as_mut_ptr(), 1, 0);
-            let sinf_fn = LLVMAddFunction(module, c"sinf".as_ptr(), sinf_ty);
-
-            let mut fn_params = [ptr_ty, ptr_ty, ptr_ty];
-            let fn_ty = LLVMFunctionType(void_ty, fn_params.as_mut_ptr(), 3, 0);
-            let func = LLVMAddFunction(module, c"onda_process_dist_iv_remat".as_ptr(), fn_ty);
-
-            let pre = LLVMAppendBasicBlockInContext(ctx, func, c"pre".as_ptr());
-            let body = LLVMAppendBasicBlockInContext(ctx, func, c"body".as_ptr());
-            let exit = LLVMAppendBasicBlockInContext(ctx, func, c"exit".as_ptr());
-            let b = LLVMCreateBuilderInContext(ctx);
-
-            let out_p = LLVMGetParam(func, 2);
-
-            LLVMPositionBuilderAtEnd(b, pre);
-            LLVMBuildBr(b, body);
-
-            LLVMPositionBuilderAtEnd(b, body);
-            let zero64 = LLVMConstInt(i64_ty, 0, 0);
-            let one64 = LLVMConstInt(i64_ty, 1, 0);
-            let iv = LLVMBuildPhi(b, i64_ty, c"iv".as_ptr());
-            let p_iv = LLVMBuildPhi(b, i64_ty, c"p.iv".as_ptr());
-            let p_back = LLVMBuildPhi(b, i64_ty, c"p.back".as_ptr());
-            let p_remat = LLVMBuildPhi(b, i64_ty, c"p.remat".as_ptr());
-            let acc_phi = LLVMBuildPhi(b, f32_ty, c"acc".as_ptr());
-
-            let iv_next = LLVMBuildNSWAdd(b, iv, one64, c"iv.next".as_ptr());
-            // Rematerializable IV expression (`add iv, 7`) consumed ONLY by `p_remat`'s backedge.
-            let remat_expr = LLVMBuildAdd(b, iv, LLVMConstInt(i64_ty, 7, 0), c"remat.add".as_ptr());
-
-            // Acyclic expensive math stage using `iv.back` directly in the body.
-            let next_f = LLVMBuildSIToFP(b, iv_next, f32_ty, c"next.f".as_ptr());
-            let mut sin_args = [next_f];
-            let sin_v = LLVMBuildCall2(
-                b,
-                sinf_ty,
-                sinf_fn,
-                sin_args.as_mut_ptr(),
-                1,
-                c"sin.v".as_ptr(),
-            );
-
-            // Cyclic stage consuming `sin_v` plus the three PHIs backed by `iv`, `iv.back`, `remat_expr`.
-            let s01 = LLVMBuildAdd(b, p_iv, p_back, c"s01".as_ptr());
-            let s012 = LLVMBuildAdd(b, s01, p_remat, c"s012".as_ptr());
-            let pf = LLVMBuildSIToFP(b, s012, f32_ty, c"pf".as_ptr());
-            let term = LLVMBuildFAdd(b, sin_v, pf, c"term".as_ptr());
-            let acc_next = LLVMBuildFAdd(
-                b,
-                LLVMBuildFMul(b, acc_phi, LLVMConstReal(f32_ty, 0.5), c"dec".as_ptr()),
-                term,
-                c"acc.n".as_ptr(),
-            );
-
-            let mut out_idxs = [iv];
-            let out_gep =
-                LLVMBuildInBoundsGEP2(b, f32_ty, out_p, out_idxs.as_mut_ptr(), 1, c"op".as_ptr());
-            LLVMBuildStore(b, acc_next, out_gep);
-
-            let mut iv_vs = [zero64, iv_next];
-            let mut iv_bs = [pre, body];
-            LLVMAddIncoming(iv, iv_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-            let mut piv_vs = [zero64, iv];
-            LLVMAddIncoming(p_iv, piv_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-            let mut pback_vs = [zero64, iv_next];
-            LLVMAddIncoming(p_back, pback_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-            let mut premat_vs = [zero64, remat_expr];
-            LLVMAddIncoming(p_remat, premat_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-            let mut acc_vs = [LLVMConstReal(f32_ty, 0.0), acc_next];
-            LLVMAddIncoming(acc_phi, acc_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-
-            // Exact multiple of 64 (`0..256`) with 1 write and 0 reads -> `guard_bb == None`.
-            let cmp = LLVMBuildICmp(
-                b,
-                LLVMIntPredicate::LLVMIntSLT,
-                iv_next,
-                LLVMConstInt(i64_ty, 256, 0),
-                c"c".as_ptr(),
-            );
-            LLVMBuildCondBr(b, cmp, body, exit);
-
-            LLVMPositionBuilderAtEnd(b, exit);
-            LLVMBuildRetVoid(b);
-            LLVMDisposeBuilder(b);
-
-            let loops = find_innermost_loops(func);
-            assert_eq!(loops.len(), 1);
-            let tuning = TargetTuning::from_hardware(16, 16, 16, false);
-            let mut visited = HashSet::new();
-            let (changed, _) =
-                distribute_loop(ctx, module, func, &loops[0], 256, tuning, &mut visited)
-                    .expect("distribute_loop should not error");
-            assert!(
-                changed,
-                "expected 2-stage loop with sinf + cyclic PHIs to distribute"
-            );
-            assert_eq!(
-                LLVMVerifyFunction(func, LLVMVerifierFailureAction::LLVMReturnStatusAction),
-                0,
-                "distributed function IR must verify cleanly"
-            );
-
-            let ir_ptr = LLVMPrintValueToString(func);
-            let ir = std::ffi::CStr::from_ptr(ir_ptr)
-                .to_string_lossy()
-                .into_owned();
-            LLVMDisposeMessage(ir_ptr);
-            assert!(
-                !ir.contains("undef"),
-                "unguarded distribution must not leak `undef` from erased header:\n{ir}"
-            );
-
-            LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
-        }
-    }
-
-    #[test]
-    fn match_canonical_iv_rejects_in_loop_reused_latch_cmp() {
-        unsafe {
-            let ctx = LLVMContextCreate();
-            let module = LLVMModuleCreateWithNameInContext(c"iv_cmp_reuse".as_ptr(), ctx);
-            let i32_ty = LLVMInt32TypeInContext(ctx);
-            let f32_ty = LLVMFloatTypeInContext(ctx);
-            let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
-            let void_ty = LLVMVoidTypeInContext(ctx);
-            let mut fn_params = [ptr_ty, i32_ty];
-            let fn_ty = LLVMFunctionType(void_ty, fn_params.as_mut_ptr(), 2, 0);
-            let func = LLVMAddFunction(module, c"onda_process_cmp_reuse".as_ptr(), fn_ty);
-
-            let pre = LLVMAppendBasicBlockInContext(ctx, func, c"pre".as_ptr());
-            let body = LLVMAppendBasicBlockInContext(ctx, func, c"body".as_ptr());
-            let exit = LLVMAppendBasicBlockInContext(ctx, func, c"exit".as_ptr());
-            let b = LLVMCreateBuilderInContext(ctx);
-            let out_p = LLVMGetParam(func, 0);
-            let n = LLVMGetParam(func, 1);
-
-            LLVMPositionBuilderAtEnd(b, pre);
-            LLVMBuildBr(b, body);
-
-            LLVMPositionBuilderAtEnd(b, body);
-            let iv = LLVMBuildPhi(b, i32_ty, c"iv".as_ptr());
-            let iv_next = LLVMBuildNSWAdd(b, iv, LLVMConstInt(i32_ty, 1, 0), c"iv.n".as_ptr());
-            let cmp = LLVMBuildICmp(b, LLVMIntPredicate::LLVMIntSLT, iv_next, n, c"c".as_ptr());
-            let val = LLVMBuildSelect(
-                b,
-                cmp,
-                LLVMConstReal(f32_ty, 1.0),
-                LLVMConstReal(f32_ty, 0.0),
-                c"sel".as_ptr(),
-            );
-            let mut idx = [iv];
-            let gep = LLVMBuildInBoundsGEP2(b, f32_ty, out_p, idx.as_mut_ptr(), 1, c"p".as_ptr());
-            LLVMBuildStore(b, val, gep);
-            let mut iv_vs = [LLVMConstInt(i32_ty, 0, 0), iv_next];
-            let mut iv_bs = [pre, body];
-            LLVMAddIncoming(iv, iv_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-            LLVMBuildCondBr(b, cmp, body, exit);
-
-            LLVMPositionBuilderAtEnd(b, exit);
-            LLVMBuildRetVoid(b);
-            LLVMDisposeBuilder(b);
-
-            let loops = find_innermost_loops(func);
-            assert_eq!(loops.len(), 1);
-            assert!(
-                match_canonical_iv(&loops[0]).is_none(),
-                "match_canonical_iv must reject latch_cmp reused inside the loop body"
-            );
-
-            LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
-        }
-    }
-
-    #[test]
-    fn distribute_loop_marks_multi_store_write_only_local_alloca_cyclic() {
-        use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyFunction};
-        use llvm_sys::core::{LLVMDisposeMessage, LLVMPrintValueToString};
-
-        unsafe {
-            let ctx = LLVMContextCreate();
-            let module = LLVMModuleCreateWithNameInContext(c"dist_multi_alloca".as_ptr(), ctx);
-            let f32_ty = LLVMFloatTypeInContext(ctx);
-            let i64_ty = LLVMInt64TypeInContext(ctx);
-            let ptr_ty = LLVMPointerTypeInContext(ctx, 0);
-            let void_ty = LLVMVoidTypeInContext(ctx);
-
-            let mut sinf_params = [f32_ty];
-            let sinf_ty = LLVMFunctionType(f32_ty, sinf_params.as_mut_ptr(), 1, 0);
-            let sinf_fn = LLVMAddFunction(module, c"sinf".as_ptr(), sinf_ty);
-
-            let mut fn_params = [ptr_ty, ptr_ty, ptr_ty];
-            let fn_ty = LLVMFunctionType(void_ty, fn_params.as_mut_ptr(), 3, 0);
-            let func = LLVMAddFunction(module, c"onda_process_multi_alloca".as_ptr(), fn_ty);
-
-            let pre = LLVMAppendBasicBlockInContext(ctx, func, c"pre".as_ptr());
-            let body = LLVMAppendBasicBlockInContext(ctx, func, c"body".as_ptr());
-            let exit = LLVMAppendBasicBlockInContext(ctx, func, c"exit".as_ptr());
-            let b = LLVMCreateBuilderInContext(ctx);
-
-            let state_p = LLVMGetParam(func, 0);
-            let out_p = LLVMGetParam(func, 2);
-
-            // Stack buffer `[257 x float]` written at BOTH `buf[iv]` and `buf[iv + 1]`
-            // (cross-iteration WAW dependence at distance 1), read only after the loop.
-            LLVMPositionBuilderAtEnd(b, pre);
-            let buf_ty = LLVMArrayType2(f32_ty, 257);
-            let buf = LLVMBuildAlloca(b, buf_ty, c"buf".as_ptr());
-            LLVMBuildBr(b, body);
-
-            LLVMPositionBuilderAtEnd(b, body);
-            let zero64 = LLVMConstInt(i64_ty, 0, 0);
-            let one64 = LLVMConstInt(i64_ty, 1, 0);
-            let iv = LLVMBuildPhi(b, i64_ty, c"iv".as_ptr());
-            let acc_phi = LLVMBuildPhi(b, f32_ty, c"acc".as_ptr());
-            let iv_next = LLVMBuildNSWAdd(b, iv, one64, c"iv.n".as_ptr());
-
-            let iv_f = LLVMBuildSIToFP(b, iv, f32_ty, c"iv.f".as_ptr());
-            let mut sin_args = [iv_f];
-            let sin_v = LLVMBuildCall2(
-                b,
-                sinf_ty,
-                sinf_fn,
-                sin_args.as_mut_ptr(),
-                1,
-                c"sin.v".as_ptr(),
-            );
-            let sin_v2 = LLVMBuildFAdd(b, sin_v, LLVMConstReal(f32_ty, 1.0), c"sin.v2".as_ptr());
-
-            // Two overlapping affine stores into write-only `buf`.
-            let mut idx0 = [zero64, iv];
-            let p0 = LLVMBuildInBoundsGEP2(b, buf_ty, buf, idx0.as_mut_ptr(), 2, c"bp0".as_ptr());
-            LLVMBuildStore(b, sin_v, p0);
-            let mut idx1 = [zero64, iv_next];
-            let p1 = LLVMBuildInBoundsGEP2(b, buf_ty, buf, idx1.as_mut_ptr(), 2, c"bp1".as_ptr());
-            LLVMBuildStore(b, sin_v2, p1);
-
-            // Cyclic state accumulator so `distribute_loop` distributes the `sinf` stage.
-            let acc_next = LLVMBuildFAdd(
-                b,
-                LLVMBuildFMul(b, acc_phi, LLVMConstReal(f32_ty, 0.5), c"dec".as_ptr()),
-                sin_v,
-                c"acc.n".as_ptr(),
-            );
-            let mut out_idx = [iv];
-            let out_gep =
-                LLVMBuildInBoundsGEP2(b, f32_ty, out_p, out_idx.as_mut_ptr(), 1, c"op".as_ptr());
-            LLVMBuildStore(b, acc_next, out_gep);
-
-            let mut iv_vs = [zero64, iv_next];
-            let mut iv_bs = [pre, body];
-            LLVMAddIncoming(iv, iv_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-            let mut acc_vs = [LLVMConstReal(f32_ty, 0.0), acc_next];
-            LLVMAddIncoming(acc_phi, acc_vs.as_mut_ptr(), iv_bs.as_mut_ptr(), 2);
-
-            let cmp = LLVMBuildICmp(
-                b,
-                LLVMIntPredicate::LLVMIntSLT,
-                iv_next,
-                LLVMConstInt(i64_ty, 256, 0),
-                c"c".as_ptr(),
-            );
-            LLVMBuildCondBr(b, cmp, body, exit);
-
-            LLVMPositionBuilderAtEnd(b, exit);
-            let mut ex_idx = [zero64, LLVMConstInt(i64_ty, 10, 0)];
-            let ex_p =
-                LLVMBuildInBoundsGEP2(b, buf_ty, buf, ex_idx.as_mut_ptr(), 2, c"exp".as_ptr());
-            let ex_v = LLVMBuildLoad2(b, f32_ty, ex_p, c"exv".as_ptr());
-            LLVMBuildStore(b, ex_v, state_p);
-            LLVMBuildRetVoid(b);
-            LLVMDisposeBuilder(b);
-
-            let loops = find_innermost_loops(func);
-            assert_eq!(loops.len(), 1);
-            let tuning = TargetTuning::from_hardware(16, 16, 16, false);
-            let mut visited = HashSet::new();
-            let (changed, _) =
-                distribute_loop(ctx, module, func, &loops[0], 256, tuning, &mut visited)
-                    .expect("distribute_loop should not error");
-            assert_eq!(
-                LLVMVerifyFunction(func, LLVMVerifierFailureAction::LLVMReturnStatusAction),
-                0,
-                "function IR must verify cleanly"
-            );
-            if changed {
-                let ir_ptr = LLVMPrintValueToString(func);
-                let ir = std::ffi::CStr::from_ptr(ir_ptr)
-                    .to_string_lossy()
-                    .into_owned();
-                LLVMDisposeMessage(ir_ptr);
-                // Any store into `%bp0` or `%bp1` must NOT carry `!llvm.access.group`.
-                for line in ir.lines() {
-                    if line.contains("store float")
-                        && (line.contains("%bp0") || line.contains("%bp1"))
-                    {
-                        assert!(
-                            !line.contains("llvm.access.group"),
-                            "multi-store write-only LocalAlloca must not be marked parallel:\n{line}\nFull IR:\n{ir}"
-                        );
-                    }
-                }
-            }
-
-            LLVMDisposeModule(module);
-            LLVMContextDispose(ctx);
-        }
-    }
 }

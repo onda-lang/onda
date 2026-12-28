@@ -180,7 +180,8 @@ impl FunctionEmitter<'_, '_> {
                 condition,
                 then_block,
                 else_block,
-            } => self.lower_if(*condition, then_block, else_block)?,
+                settled_fallback,
+            } => self.lower_if(*condition, then_block, else_block, *settled_fallback)?,
             StatementKind::Loop { body } => self.lower_loop(body)?,
             StatementKind::Break => {
                 let Some((break_target, _)) = self.loop_stack.last().copied() else {
@@ -525,11 +526,8 @@ impl FunctionEmitter<'_, '_> {
         condition: onda_mir::Value,
         then_block: &Block,
         else_block: &Block,
+        settled_diamond: bool,
     ) -> Result<(), MirCodegenError> {
-        let settled_diamond = matches!(self.function.kind, FunctionKind::Process)
-            && self.loop_stack.is_empty()
-            && block_has_top_level_counted_loop(then_block)
-            && block_has_top_level_counted_loop(else_block);
         let condition = self.lower_value(condition)?;
         let then_bb = append_block(self.module.context, self.declaration.value, "if_then")?;
         let else_bb = append_block(self.module.context, self.declaration.value, "if_else")?;
@@ -1733,12 +1731,16 @@ impl FunctionEmitter<'_, '_> {
                         lowered[2],
                         c_name("range_wrap_over")?.as_ptr(),
                     );
-                    let wrapped = LLVMBuildSub(
-                        self.builder,
-                        lowered[0],
-                        width_const,
-                        c_name("range_wrap_sub")?.as_ptr(),
-                    );
+                    let wrapped = if max == hi + 1 {
+                        lowered[1]
+                    } else {
+                        LLVMBuildSub(
+                            self.builder,
+                            lowered[0],
+                            width_const,
+                            c_name("range_wrap_sub")?.as_ptr(),
+                        )
+                    };
                     return Ok(LLVMBuildSelect(
                         self.builder,
                         over,
@@ -1755,12 +1757,16 @@ impl FunctionEmitter<'_, '_> {
                         lowered[1],
                         c_name("range_wrap_under")?.as_ptr(),
                     );
-                    let wrapped = LLVMBuildAdd(
-                        self.builder,
-                        lowered[0],
-                        width_const,
-                        c_name("range_wrap_add")?.as_ptr(),
-                    );
+                    let wrapped = if min == lo - 1 {
+                        lowered[2]
+                    } else {
+                        LLVMBuildAdd(
+                            self.builder,
+                            lowered[0],
+                            width_const,
+                            c_name("range_wrap_add")?.as_ptr(),
+                        )
+                    };
                     return Ok(LLVMBuildSelect(
                         self.builder,
                         under,
@@ -1777,12 +1783,16 @@ impl FunctionEmitter<'_, '_> {
                         lowered[1],
                         c_name("range_wrap_under")?.as_ptr(),
                     );
-                    let added = LLVMBuildAdd(
-                        self.builder,
-                        lowered[0],
-                        width_const,
-                        c_name("range_wrap_add")?.as_ptr(),
-                    );
+                    let added = if min == lo - 1 {
+                        lowered[2]
+                    } else {
+                        LLVMBuildAdd(
+                            self.builder,
+                            lowered[0],
+                            width_const,
+                            c_name("range_wrap_add")?.as_ptr(),
+                        )
+                    };
                     let clamped_low = LLVMBuildSelect(
                         self.builder,
                         under,
@@ -1797,12 +1807,16 @@ impl FunctionEmitter<'_, '_> {
                         lowered[2],
                         c_name("range_wrap_over")?.as_ptr(),
                     );
-                    let subbed = LLVMBuildSub(
-                        self.builder,
-                        clamped_low,
-                        width_const,
-                        c_name("range_wrap_sub")?.as_ptr(),
-                    );
+                    let subbed = if max == hi + 1 {
+                        lowered[1]
+                    } else {
+                        LLVMBuildSub(
+                            self.builder,
+                            clamped_low,
+                            width_const,
+                            c_name("range_wrap_sub")?.as_ptr(),
+                        )
+                    };
                     return Ok(LLVMBuildSelect(
                         self.builder,
                         over,
@@ -2061,16 +2075,58 @@ impl FunctionEmitter<'_, '_> {
             }
         }
         if self.module.fast_math && scalar == onda_mir::ScalarType::F32 {
-            if let Some(call) = super::inline_math::emit_fast_f32_intrinsic(
-                self.module.context,
-                self.module.module,
-                self.builder,
-                intrinsic,
-                args,
-                &lowered,
-                self.module.target_tuning.has_hw_fma(),
-            )? {
-                return Ok(call);
+            let has_vector_math = self.module.vector_math.is_available();
+            if has_vector_math {
+                // When VFABI SLEEF vector math is available (SSE2, AVX2/FMA,
+                // AVX-512, AArch64 NEON), route fast-math `pow(const_base, x)`
+                // through `@exp2f` so `LoopVectorize` emits `@Sleef_exp2f*`
+                // (upgraded & inlined on HW-FMA targets and kept vectorized on
+                // SSE2), while keeping all other transcendentals as compact
+                // VFABI calls so SSE2 never legalizes `llvm.rint` into scalar
+                // `rintf` libcalls.
+                if intrinsic == onda_mir::Intrinsic::Pow && args.len() == 2 {
+                    if let Value::Constant(onda_mir::ScalarValue::F32(base)) = args[0] {
+                        if base > 0.0 && base.is_finite() {
+                            let exp_arg = if base == 2.0 {
+                                lowered[1]
+                            } else {
+                                let log2_base = f64::from(base).log2();
+                                let mul = LLVMBuildFMul(
+                                    self.builder,
+                                    lowered[1],
+                                    LLVMConstReal(
+                                        LLVMFloatTypeInContext(self.module.context),
+                                        log2_base,
+                                    ),
+                                    c_name("pow_exp")?.as_ptr(),
+                                );
+                                self.set_fast_math(mul);
+                                mul
+                            };
+                            let call = super::vector_math::emit_exp2_call(
+                                self.module.context,
+                                self.module.module,
+                                self.builder,
+                                self.module.vector_math,
+                                scalar,
+                                exp_arg,
+                            )?;
+                            self.set_fast_math(call);
+                            return Ok(call);
+                        }
+                    }
+                }
+            } else if self.module.target_tuning.supports_inline_math() {
+                if let Some(call) = super::inline_math::emit_fast_f32_intrinsic(
+                    self.module.context,
+                    self.module.module,
+                    self.builder,
+                    intrinsic,
+                    args,
+                    &lowered,
+                )? {
+                    return Ok(call);
+                }
             }
         }
         if self.module.vector_math.is_available() {
@@ -3922,10 +3978,4 @@ impl FunctionEmitter<'_, '_> {
             scopes.invariant_group,
         );
     }
-}
-
-fn block_has_top_level_counted_loop(block: &Block) -> bool {
-    block.statements.iter().any(|statement| {
-        matches!(&statement.kind, StatementKind::Loop { body } if onda_mir::counted_loop(body).is_some())
-    })
 }

@@ -515,6 +515,7 @@ impl<'a> FunctionLowerer<'a> {
                             condition: condition.value,
                             then_block,
                             else_block,
+                            settled_fallback: false,
                         },
                         loc.clone().into(),
                     );
@@ -552,6 +553,7 @@ impl<'a> FunctionLowerer<'a> {
                                 condition: condition.value,
                                 then_block,
                                 else_block,
+                                settled_fallback: false,
                             },
                             loc.clone().into(),
                         );
@@ -1109,6 +1111,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: step_negative,
                 then_block: negative,
                 else_block: zero_step,
+                settled_fallback: false,
             },
             location.clone(),
         );
@@ -1119,6 +1122,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: step_positive,
                 then_block: positive,
                 else_block: non_positive,
+                settled_fallback: false,
             },
             location,
         );
@@ -1138,6 +1142,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition,
                 then_block: MirBlock::default(),
                 else_block: failed,
+                settled_fallback: false,
             },
             location,
         );
@@ -1183,6 +1188,7 @@ impl<'a> FunctionLowerer<'a> {
                 condition: at_last,
                 then_block: finished,
                 else_block: increment,
+                settled_fallback: false,
             },
             location,
         );

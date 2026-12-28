@@ -399,8 +399,22 @@ block:
     let ir = lower_optimized_mir_to_llvm_ir_with_options(&program, MirCompileOptions::default())
         .unwrap();
     let process = ir
-        .split("@onda_process(")
-        .nth(1)
+        .split("define ")
+        .skip(1)
+        .find(|chunk| {
+            chunk
+                .lines()
+                .next()
+                .is_some_and(|header| header.contains("@onda_process.full("))
+        })
+        .or_else(|| {
+            ir.split("define ").skip(1).find(|chunk| {
+                chunk
+                    .lines()
+                    .next()
+                    .is_some_and(|header| header.contains("@onda_process("))
+            })
+        })
         .unwrap()
         .split("\n}")
         .next()

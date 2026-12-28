@@ -344,6 +344,7 @@ impl<'a> FunctionLowerer<'a> {
                     condition: value.value,
                     then_block,
                     else_block: MirBlock::default(),
+                    settled_fallback: false,
                 },
                 location,
             );

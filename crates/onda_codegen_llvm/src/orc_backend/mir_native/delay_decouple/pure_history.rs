@@ -11,7 +11,7 @@ use onda_mir::{FloatBounds, ScalarType};
 use super::super::inline_math::mark_likely_branch;
 use super::super::llvm_ir_utils::{
     attach_parallel_loop_metadata, const_i64_val, const_scalar_fp_val, const_u64_val,
-    has_external_use_in_other_block,
+    get_fast_math_flags, has_external_use_in_other_block,
 };
 use super::super::loop_distribute::{
     classify_mem_access, match_canonical_iv, AudioAliasGuardPlan, MemAccess,
@@ -34,13 +34,19 @@ pub(super) enum TapUpperBound {
         inv: LLVMValueRef,
         scale: f64,
         bias: f64,
+        /// Optional unconditional constant upper bound (from clamping intrinsics
+        /// such as `llvm.minnum`/`llvm.minimum`), valid without any preheader guard.
+        const_ub: Option<f64>,
         /// `(d_init, step, period)` triples requiring `0 <= d_init < period && 0 <= step < period && period >= min_safe`.
         phasor_guards: Vec<(LLVMValueRef, LLVMValueRef, LLVMValueRef)>,
     },
 }
 
-/// Match a loop-carried additive wrap phasor `d = select(olt(fadd(step, d_phi), period), sum, fsub(sum, period))`
-/// (either the PHI `d_phi` or its wrapped backedge `sel`). Returns `(d_init, step, period)`.
+/// Match a loop-carried additive wrap phasor in either canonical form:
+/// - `d = select(olt(sum, period), sum, fsub(sum, period))` (or `oge` swapped)
+/// - `d = fsub(sum, select(olt(sum, period), 0.0, period))` (InstCombine form)
+///
+/// Accepts either the PHI `d_phi` or its wrapped backedge, returning `(d_init, step, period)`.
 unsafe fn match_wrap_phasor_fp(
     v: LLVMValueRef,
     lp: &SimpleLoop,
@@ -49,19 +55,22 @@ unsafe fn match_wrap_phasor_fp(
     if inst.is_null() || LLVMGetInstructionParent(inst) != lp.header {
         return None;
     }
-    let (d_phi, sel) = match LLVMGetInstructionOpcode(inst) {
+    let (d_phi, back) = match LLVMGetInstructionOpcode(inst) {
         LLVMOpcode::LLVMPHI => {
-            let back = phi_incoming_for(inst, lp.header)?;
-            let bi = LLVMIsAInstruction(back);
+            let b = phi_incoming_for(inst, lp.header)?;
+            let bi = LLVMIsAInstruction(b);
             if bi.is_null()
                 || LLVMGetInstructionParent(bi) != lp.header
-                || LLVMGetInstructionOpcode(bi) != LLVMOpcode::LLVMSelect
+                || !matches!(
+                    LLVMGetInstructionOpcode(bi),
+                    LLVMOpcode::LLVMSelect | LLVMOpcode::LLVMFSub
+                )
             {
                 return None;
             }
             (inst, bi)
         }
-        LLVMOpcode::LLVMSelect => {
+        LLVMOpcode::LLVMSelect | LLVMOpcode::LLVMFSub => {
             // Find the header PHI whose backedge is `inst`.
             let mut found = None;
             for p in header_phis(lp.header) {
@@ -75,27 +84,89 @@ unsafe fn match_wrap_phasor_fp(
         _ => return None,
     };
     let d_init = phi_incoming_for(d_phi, lp.preheader)?;
-    let cond = LLVMIsAInstruction(LLVMGetOperand(sel, 0));
-    if cond.is_null()
-        || LLVMGetInstructionParent(cond) != lp.header
-        || LLVMGetInstructionOpcode(cond) != LLVMOpcode::LLVMFCmp
-        || LLVMGetFCmpPredicate(cond) != LLVMRealPredicate::LLVMRealOLT
-    {
-        return None;
-    }
-    let sum = LLVMGetOperand(cond, 0);
-    let period = LLVMGetOperand(cond, 1);
-    if is_defined_in_loop(period, &lp.block_set) || LLVMGetOperand(sel, 1) != sum {
-        return None;
-    }
-    let diff = LLVMIsAInstruction(LLVMGetOperand(sel, 2));
-    if diff.is_null()
-        || LLVMGetInstructionOpcode(diff) != LLVMOpcode::LLVMFSub
-        || LLVMGetOperand(diff, 0) != sum
-        || LLVMGetOperand(diff, 1) != period
-    {
-        return None;
-    }
+    let (sum, period) = match LLVMGetInstructionOpcode(back) {
+        LLVMOpcode::LLVMSelect => {
+            let cond = LLVMIsAInstruction(LLVMGetOperand(back, 0));
+            if cond.is_null()
+                || LLVMGetInstructionParent(cond) != lp.header
+                || LLVMGetInstructionOpcode(cond) != LLVMOpcode::LLVMFCmp
+            {
+                return None;
+            }
+            let pred = LLVMGetFCmpPredicate(cond);
+            let c0 = LLVMGetOperand(cond, 0);
+            let c1 = LLVMGetOperand(cond, 1);
+            let t_val = LLVMGetOperand(back, 1);
+            let f_val = LLVMGetOperand(back, 2);
+            let (sum, period, diff_val) = match pred {
+                LLVMRealPredicate::LLVMRealOLT | LLVMRealPredicate::LLVMRealULT => {
+                    if t_val != c0 {
+                        return None;
+                    }
+                    (c0, c1, f_val)
+                }
+                LLVMRealPredicate::LLVMRealOGE | LLVMRealPredicate::LLVMRealUGE => {
+                    if f_val != c0 {
+                        return None;
+                    }
+                    (c0, c1, t_val)
+                }
+                _ => return None,
+            };
+            if is_defined_in_loop(period, &lp.block_set) {
+                return None;
+            }
+            let diff = LLVMIsAInstruction(diff_val);
+            if diff.is_null()
+                || LLVMGetInstructionOpcode(diff) != LLVMOpcode::LLVMFSub
+                || LLVMGetOperand(diff, 0) != sum
+                || LLVMGetOperand(diff, 1) != period
+            {
+                return None;
+            }
+            (sum, period)
+        }
+        LLVMOpcode::LLVMFSub => {
+            // InstCombine form: `fsub(sum, select(olt(sum, period), 0.0, period))`
+            // or `fsub(sum, select(oge(sum, period), period, 0.0))`.
+            let sum = LLVMGetOperand(back, 0);
+            let sel = LLVMIsAInstruction(LLVMGetOperand(back, 1));
+            if sel.is_null()
+                || LLVMGetInstructionParent(sel) != lp.header
+                || LLVMGetInstructionOpcode(sel) != LLVMOpcode::LLVMSelect
+            {
+                return None;
+            }
+            let cond = LLVMIsAInstruction(LLVMGetOperand(sel, 0));
+            if cond.is_null()
+                || LLVMGetInstructionParent(cond) != lp.header
+                || LLVMGetInstructionOpcode(cond) != LLVMOpcode::LLVMFCmp
+                || LLVMGetOperand(cond, 0) != sum
+            {
+                return None;
+            }
+            let period = LLVMGetOperand(cond, 1);
+            if is_defined_in_loop(period, &lp.block_set) {
+                return None;
+            }
+            let t_val = LLVMGetOperand(sel, 1);
+            let f_val = LLVMGetOperand(sel, 2);
+            let ok = match LLVMGetFCmpPredicate(cond) {
+                LLVMRealPredicate::LLVMRealOLT | LLVMRealPredicate::LLVMRealULT => {
+                    const_scalar_fp_val(t_val) == Some(0.0) && f_val == period
+                }
+                LLVMRealPredicate::LLVMRealOGE | LLVMRealPredicate::LLVMRealUGE => {
+                    t_val == period && const_scalar_fp_val(f_val) == Some(0.0)
+                }
+                _ => false,
+            };
+            if !ok {
+                return None;
+            }
+            (sum, period)
+        }
+        _ => return None,
+    };
     let sum_inst = LLVMIsAInstruction(sum);
     if sum_inst.is_null() || LLVMGetInstructionOpcode(sum_inst) != LLVMOpcode::LLVMFAdd {
         return None;
@@ -128,6 +199,7 @@ pub(super) unsafe fn symbolic_fp_ub(
             inv: v,
             scale: 1.0,
             bias: 0.0,
+            const_ub: None,
             phasor_guards: Vec::new(),
         });
     }
@@ -136,6 +208,7 @@ pub(super) unsafe fn symbolic_fp_ub(
             inv: period,
             scale: 1.0,
             bias: 0.0,
+            const_ub: None,
             phasor_guards: vec![(d_init, step, period)],
         });
     }
@@ -152,17 +225,21 @@ pub(super) unsafe fn symbolic_fp_ub(
             };
             let a = symbolic_fp_ub(LLVMGetOperand(inst, 0), lp, depth - 1)?;
             let b = symbolic_fp_ub(LLVMGetOperand(inst, 1), lp, depth - 1)?;
+            let add_ub = |x: f64, y: f64| -> Option<f64> {
+                FloatBounds::new(Some(x), Some(x), true)
+                    .add(FloatBounds::new(Some(y), Some(y), true), scalar)
+                    .hi()
+            };
             match (a, b) {
                 (TapUpperBound::Const(ca), TapUpperBound::Const(cb)) => {
-                    let sum = FloatBounds::new(Some(ca), Some(ca), true)
-                        .add(FloatBounds::new(Some(cb), Some(cb), true), scalar);
-                    Some(TapUpperBound::Const(sum.hi()?))
+                    Some(TapUpperBound::Const(add_ub(ca, cb)?))
                 }
                 (
                     TapUpperBound::AffineFp {
                         inv,
                         scale,
                         bias,
+                        const_ub,
                         phasor_guards,
                     },
                     TapUpperBound::Const(c),
@@ -173,12 +250,14 @@ pub(super) unsafe fn symbolic_fp_ub(
                         inv,
                         scale,
                         bias,
+                        const_ub,
                         phasor_guards,
                     },
                 ) => Some(TapUpperBound::AffineFp {
                     inv,
                     scale,
-                    bias: bias + c,
+                    bias: add_ub(bias, c)?,
+                    const_ub: const_ub.and_then(|x| add_ub(x, c)),
                     phasor_guards,
                 }),
                 (
@@ -186,12 +265,14 @@ pub(super) unsafe fn symbolic_fp_ub(
                         inv: ia,
                         scale: sa,
                         bias: ba,
+                        const_ub: ca,
                         mut phasor_guards,
                     },
                     TapUpperBound::AffineFp {
                         inv: ib,
                         scale: sb,
                         bias: bb,
+                        const_ub: cb,
                         phasor_guards: gb,
                     },
                 ) if ia == ib => {
@@ -202,8 +283,9 @@ pub(super) unsafe fn symbolic_fp_ub(
                     }
                     Some(TapUpperBound::AffineFp {
                         inv: ia,
-                        scale: sa + sb,
-                        bias: ba + bb,
+                        scale: add_ub(sa, sb)?,
+                        bias: add_ub(ba, bb)?,
+                        const_ub: ca.zip(cb).and_then(|(xa, xb)| add_ub(xa, xb)),
                         phasor_guards,
                     })
                 }
@@ -212,27 +294,37 @@ pub(super) unsafe fn symbolic_fp_ub(
         }
         LLVMOpcode::LLVMCall => {
             let cname = fn_name(LLVMGetCalledValue(inst));
-            let fmf_nnan = (LLVMGetFastMathFlags(inst) & LLVMFastMathNoNaNs) != 0;
+            let fmf_nnan = (get_fast_math_flags(inst) & LLVMFastMathNoNaNs) != 0;
             if cname.starts_with("llvm.minimum.") {
                 let o0 = LLVMGetOperand(inst, 0);
                 let o1 = LLVMGetOperand(inst, 1);
+                let tighten_const_ub = |ub: TapUpperBound, c: f64| match ub {
+                    TapUpperBound::Const(x) => TapUpperBound::Const(x.min(c)),
+                    TapUpperBound::AffineFp {
+                        inv,
+                        scale,
+                        bias,
+                        const_ub,
+                        phasor_guards,
+                    } => TapUpperBound::AffineFp {
+                        inv,
+                        scale,
+                        bias,
+                        const_ub: Some(const_ub.map_or(c, |x| x.min(c))),
+                        phasor_guards,
+                    },
+                };
                 // `minimum(NaN, c) = NaN` (which `fptosi.sat` maps to `0`), so
                 // both `c` and the inner symbolic bound are valid upper bounds.
                 if let Some(c) = const_scalar_fp_val(o1) {
                     return symbolic_fp_ub(o0, lp, depth - 1)
                         .or(Some(TapUpperBound::Const(c)))
-                        .map(|ub| match ub {
-                            TapUpperBound::Const(x) => TapUpperBound::Const(x.min(c)),
-                            other => other,
-                        });
+                        .map(|ub| tighten_const_ub(ub, c));
                 }
                 if let Some(c) = const_scalar_fp_val(o0) {
                     return symbolic_fp_ub(o1, lp, depth - 1)
                         .or(Some(TapUpperBound::Const(c)))
-                        .map(|ub| match ub {
-                            TapUpperBound::Const(x) => TapUpperBound::Const(x.min(c)),
-                            other => other,
-                        });
+                        .map(|ub| tighten_const_ub(ub, c));
                 }
                 None
             } else if cname.starts_with("llvm.minnum.") {
@@ -249,7 +341,19 @@ pub(super) unsafe fn symbolic_fp_ub(
                             .or(Some(TapUpperBound::Const(c)))
                             .map(|ub| match ub {
                                 TapUpperBound::Const(x) => TapUpperBound::Const(x.min(c)),
-                                other_ub => other_ub,
+                                TapUpperBound::AffineFp {
+                                    inv,
+                                    scale,
+                                    bias,
+                                    const_ub,
+                                    phasor_guards,
+                                } => TapUpperBound::AffineFp {
+                                    inv,
+                                    scale,
+                                    bias,
+                                    const_ub: Some(const_ub.map_or(c, |x| x.min(c))),
+                                    phasor_guards,
+                                },
                             });
                     }
                     Some(TapUpperBound::Const(c))
@@ -273,11 +377,13 @@ pub(super) unsafe fn symbolic_fp_ub(
                         inv,
                         scale,
                         bias,
+                        const_ub,
                         phasor_guards,
                     } => TapUpperBound::AffineFp {
                         inv,
                         scale,
                         bias: bias.max(c),
+                        const_ub: const_ub.map(|x| x.max(c)),
                         phasor_guards,
                     },
                 };
@@ -301,11 +407,13 @@ pub(super) unsafe fn symbolic_fp_ub(
                         inv,
                         scale,
                         bias,
+                        const_ub,
                         phasor_guards,
                     } => Some(TapUpperBound::AffineFp {
                         inv,
                         scale,
                         bias: bias.max(0.0),
+                        const_ub: const_ub.map(|x| x.trunc()),
                         phasor_guards,
                     }),
                 }
@@ -334,7 +442,7 @@ unsafe fn symbolic_fp_lb(v: LLVMValueRef, depth: u8) -> Option<(f64, bool)> {
     match LLVMGetInstructionOpcode(inst) {
         LLVMOpcode::LLVMCall => {
             let cname = fn_name(LLVMGetCalledValue(inst));
-            let fmf_nnan = (LLVMGetFastMathFlags(inst) & LLVMFastMathNoNaNs) != 0;
+            let fmf_nnan = (get_fast_math_flags(inst) & LLVMFastMathNoNaNs) != 0;
             if cname.starts_with("llvm.maxnum.") {
                 let o0 = LLVMGetOperand(inst, 0);
                 let o1 = LLVMGetOperand(inst, 1);
@@ -461,9 +569,13 @@ pub(super) unsafe fn prove_nonneg_tap_ub(
                     return None;
                 }
                 match ub {
-                    TapUpperBound::Const(x) if x <= max_s && x + c_f64 <= max_s => {}
-                    // Without `nsw`, `AffineFp` cannot be locally proven non-wrapping
-                    // because an outer `smin` could discard the preheader guard.
+                    TapUpperBound::Const(x)
+                    | TapUpperBound::AffineFp {
+                        const_ub: Some(x), ..
+                    } if x <= max_s && x + c_f64 <= max_s => {}
+                    // Without `nsw` or an unconditional `const_ub`, `AffineFp` cannot be
+                    // locally proven non-wrapping because an outer `smin` could discard
+                    // the preheader guard.
                     _ => return None,
                 }
             }
@@ -473,11 +585,13 @@ pub(super) unsafe fn prove_nonneg_tap_ub(
                     inv,
                     scale,
                     bias,
+                    const_ub,
                     phasor_guards,
                 } => TapUpperBound::AffineFp {
                     inv,
                     scale,
                     bias: bias + c_f64,
+                    const_ub: const_ub.map(|x| x + c_f64),
                     phasor_guards,
                 },
             };
@@ -514,11 +628,13 @@ pub(super) unsafe fn prove_nonneg_tap_ub(
                             inv,
                             scale,
                             bias,
+                            const_ub,
                             phasor_guards,
                         } => TapUpperBound::AffineFp {
                             inv,
                             scale,
                             bias: bias.max(0.0),
+                            const_ub: const_ub.map(|x| x.max(0.0)),
                             phasor_guards,
                         },
                     }
@@ -543,11 +659,13 @@ pub(super) unsafe fn prove_nonneg_tap_ub(
                         inv,
                         scale,
                         bias,
+                        const_ub,
                         phasor_guards,
                     } => TapUpperBound::AffineFp {
                         inv,
                         scale,
                         bias: bias.max(c as f64),
+                        const_ub: const_ub.map(|x| x.max(c as f64)),
                         phasor_guards,
                     },
                 };
@@ -577,7 +695,19 @@ pub(super) unsafe fn prove_nonneg_tap_ub(
                 let lb_out = lb.min(c_f64);
                 let ub_out = match ub {
                     TapUpperBound::Const(x) => TapUpperBound::Const(x.min(c_f64)),
-                    other => other,
+                    TapUpperBound::AffineFp {
+                        inv,
+                        scale,
+                        bias,
+                        const_ub,
+                        phasor_guards,
+                    } => TapUpperBound::AffineFp {
+                        inv,
+                        scale,
+                        bias,
+                        const_ub: Some(const_ub.map_or(c_f64, |x| x.min(c_f64))),
+                        phasor_guards,
+                    },
                 };
                 Some((lb_out, ub_out))
             } else if cname.starts_with("llvm.smin.") {
@@ -594,11 +724,23 @@ pub(super) unsafe fn prove_nonneg_tap_ub(
                 let lb_out = lb.min(c_f64);
                 let ub_out = match ub {
                     TapUpperBound::Const(x) => TapUpperBound::Const(x.min(c_f64)),
-                    other => {
+                    TapUpperBound::AffineFp {
+                        inv,
+                        scale,
+                        bias,
+                        const_ub,
+                        phasor_guards,
+                    } => {
                         if c >= 0 && c_f64 <= max_safe {
                             TapUpperBound::Const(c_f64)
                         } else {
-                            other
+                            TapUpperBound::AffineFp {
+                                inv,
+                                scale,
+                                bias,
+                                const_ub: Some(const_ub.map_or(c_f64, |x| x.min(c_f64))),
+                                phasor_guards,
+                            }
                         }
                     }
                 };
@@ -909,6 +1051,7 @@ pub(super) unsafe fn decouple_pure_history_ring_write(
                 scale,
                 bias,
                 phasor_guards: pg,
+                ..
             } => {
                 if scale < 0.0 {
                     return Ok((false, false));
@@ -1109,31 +1252,34 @@ pub(super) unsafe fn decouple_pure_history_ring_write(
     }
     // Chunk pre-copying of `in_base` into `buf` before `dd.ph.inner` writes `out_bases`
     // requires same-width `in_base == out` or `|in_base - out| >= trip * elem_bytes`.
+    // Erase `ph_term` first so multi-channel pairwise fallback blocks can split cleanly.
+    LLVMInstructionEraseFromParent(ph_term);
+    LLVMPositionBuilderAtEnd(b, lp.preheader);
     if let Some(ag) = audio_guard.emit(context, module, b, &iv) {
         guard = LLVMBuildAnd(b, guard, ag, c"ph.aok".as_ptr());
     }
+    let guard_exit_bb = LLVMGetInsertBlock(b);
     let gbr = LLVMBuildCondBr(b, guard, dd_chunk, bb);
     mark_likely_branch(context, gbr);
-    LLVMInstructionEraseFromParent(ph_term);
 
     // 2. `dd.ph.chunk`: compute `chunk_len = min(N - chunk_start, 64)` and copy
     //    `in_base[start + chunk_start .. +chunk_len]` into `buf[w_chunk..]`.
     LLVMPositionBuilderAtEnd(b, dd_chunk);
     let chunk_start = LLVMBuildPhi(b, iv.ty, c"ph.cs".as_ptr());
     let mut cs0_v = [iv.init];
-    let mut cs0_b = [lp.preheader];
+    let mut cs0_b = [guard_exit_bb];
     LLVMAddIncoming(chunk_start, cs0_v.as_mut_ptr(), cs0_b.as_mut_ptr(), 1);
 
     let w_chunk = LLVMBuildPhi(b, widx.ty, c"ph.wc".as_ptr());
     let mut w0_v = [widx.init];
-    let mut w0_b = [lp.preheader];
+    let mut w0_b = [guard_exit_bb];
     LLVMAddIncoming(w_chunk, w0_v.as_mut_ptr(), w0_b.as_mut_ptr(), 1);
 
     let mut other_chunk_phis: Vec<LLVMValueRef> = Vec::with_capacity(other_phis.len());
     for &(_, init, _) in &other_phis {
         let p = LLVMBuildPhi(b, LLVMTypeOf(init), c"ph.oc".as_ptr());
         let mut iv_v = [init];
-        let mut iv_b = [lp.preheader];
+        let mut iv_b = [guard_exit_bb];
         LLVMAddIncoming(p, iv_v.as_mut_ptr(), iv_b.as_mut_ptr(), 1);
         other_chunk_phis.push(p);
     }
@@ -1354,5 +1500,6 @@ pub(super) unsafe fn decouple_pure_history_ring_write(
     });
 
     LLVMDisposeBuilder(b);
+    super::super::settled_loop::retarget_header_phis(context, bb, lp.preheader, guard_exit_bb);
     Ok((true, is_pure_simd_inner))
 }

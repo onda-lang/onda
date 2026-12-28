@@ -2672,6 +2672,7 @@ fn scan_block(
                 condition,
                 then_block,
                 else_block,
+                ..
             } => {
                 scan_value(*condition, effects);
                 scan_block(program, function, then_block, effects, calls);

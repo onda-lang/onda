@@ -81,6 +81,12 @@ impl FunctionEmitter<'_, '_> {
                 }
             }
             if !out_ptrs.is_empty() {
+                // Lean O(I + O) fast path covering monotonically ascending
+                // pairwise-disjoint output buffers with either separate
+                // non-overlapping inputs or exact in-place (`in[k] == out[k]`).
+                // Keeping this check single-direction avoids register spills in
+                // the entry block; descending or non-monotonic layouts fall
+                // through to the vectorized `__onda_audio_ports_independent`.
                 let mut fast_safe = LLVMConstInt(LLVMInt1TypeInContext(context), 1, 0);
                 for k in 1..out_ptrs.len() {
                     let gt = LLVMBuildICmp(
@@ -90,23 +96,41 @@ impl FunctionEmitter<'_, '_> {
                         out_ptrs[k - 1],
                         c"audio_out_gt".as_ptr(),
                     );
-                    let gap = LLVMBuildSub(
+                    let gap_asc = LLVMBuildSub(
                         self.builder,
                         out_ptrs[k],
                         out_ptrs[k - 1],
                         c"audio_out_gap".as_ptr(),
                     );
-                    let far = LLVMBuildICmp(
+                    let far_asc = LLVMBuildICmp(
                         self.builder,
                         LLVMIntPredicate::LLVMIntUGE,
-                        gap,
+                        gap_asc,
                         extent,
                         c"audio_out_far".as_ptr(),
                     );
-                    let ok = LLVMBuildAnd(self.builder, gt, far, c"audio_out_ok".as_ptr());
-                    fast_safe = LLVMBuildAnd(self.builder, fast_safe, ok, c"audio_fast".as_ptr());
+                    let ok_asc = LLVMBuildAnd(self.builder, gt, far_asc, c"audio_out_ok".as_ptr());
+                    fast_safe =
+                        LLVMBuildAnd(self.builder, fast_safe, ok_asc, c"audio_out_asc".as_ptr());
                 }
                 if !in_ptrs.is_empty() {
+                    let exact_in_place = if in_ptrs.len() == out_ptrs.len() {
+                        let mut eq_all = LLVMConstInt(LLVMInt1TypeInContext(context), 1, 0);
+                        for k in 0..out_ptrs.len() {
+                            let eq = LLVMBuildICmp(
+                                self.builder,
+                                LLVMIntPredicate::LLVMIntEQ,
+                                in_ptrs[k],
+                                out_ptrs[k],
+                                c"audio_ip_eq".as_ptr(),
+                            );
+                            eq_all =
+                                LLVMBuildAnd(self.builder, eq_all, eq, c"audio_ip_all".as_ptr());
+                        }
+                        Some(eq_all)
+                    } else {
+                        None
+                    };
                     // Balanced binary tree reduction keeps min/max latency O(log I).
                     let mut mins = in_ptrs.clone();
                     let mut maxs = in_ptrs;
@@ -202,8 +226,11 @@ impl FunctionEmitter<'_, '_> {
                         ),
                         c"audio_in_after".as_ptr(),
                     );
-                    let in_ok =
+                    let mut in_ok =
                         LLVMBuildOr(self.builder, in_before, in_after, c"audio_in_ok".as_ptr());
+                    if let Some(ip_ok) = exact_in_place {
+                        in_ok = LLVMBuildOr(self.builder, in_ok, ip_ok, c"audio_in_ip_ok".as_ptr());
+                    }
                     fast_safe =
                         LLVMBuildAnd(self.builder, fast_safe, in_ok, c"audio_fast_safe".as_ptr());
                 }
@@ -392,11 +419,12 @@ unsafe fn mark_scalar_fallback_loops(context: LLVMContextRef, start_bb: LLVMBasi
     }
 }
 
-/// Emit (or reuse) an `internal noinline cold` helper that verifies exact
-/// pairwise equal-or-disjoint channel addresses for dense port tables
-/// `inputs[0..n_in]` and `outputs[0..n_out]`. Keeping this O(N^2) fallback
-/// out-of-line stops LLVM from hoisting vector shuffles and stack spills into
-/// the fast-path `onda_process` prologue.
+/// Emit (or reuse) an `internal noinline` helper that verifies exact pairwise
+/// equal-or-disjoint channel addresses for dense port tables `inputs[0..n_in]`
+/// and `outputs[0..n_out]`. Keeping this O(N^2) fallback out-of-line stops LLVM
+/// from hoisting vector shuffles and stack spills into the fast-path entry,
+/// while avoiding `cold` and using branchless inner reductions lets LLVM
+/// SIMD-vectorize the non-monotonic / separate-heap fallback cleanly.
 #[allow(clippy::too_many_arguments)]
 unsafe fn emit_audio_ports_independent_call(
     context: LLVMContextRef,
@@ -419,12 +447,7 @@ unsafe fn emit_audio_ports_independent_call(
     if helper.is_null() {
         helper = LLVMAddFunction(module, name.as_ptr(), fn_ty);
         LLVMSetLinkage(helper, LLVMLinkage::LLVMInternalLinkage);
-        for (attr, val) in [
-            ("nounwind", 0),
-            ("willreturn", 0),
-            ("noinline", 0),
-            ("cold", 0),
-        ] {
+        for (attr, val) in [("nounwind", 0), ("willreturn", 0), ("noinline", 0)] {
             add_enum_attribute_at_index(
                 context,
                 helper,
@@ -433,6 +456,8 @@ unsafe fn emit_audio_ports_independent_call(
                 val,
             )?;
         }
+        add_enum_param_attribute(context, helper, 1, "readonly")?;
+        add_enum_param_attribute(context, helper, 3, "readonly")?;
 
         let p_ins = LLVMGetParam(helper, 0);
         let p_n_in = LLVMGetParam(helper, 1);
@@ -441,14 +466,17 @@ unsafe fn emit_audio_ports_independent_call(
         let p_ext = LLVMGetParam(helper, 4);
 
         let entry = append_block(context, helper, "entry")?;
+        let ip_loop = append_block(context, helper, "ip_loop")?;
+        let ip_body = append_block(context, helper, "ip_body")?;
+        let ip_done = append_block(context, helper, "ip_done")?;
         let out_loop = append_block(context, helper, "out_loop")?;
         let out_body = append_block(context, helper, "out_body")?;
         let oo_loop = append_block(context, helper, "oo_loop")?;
         let oo_body = append_block(context, helper, "oo_body")?;
-        let oo_ok = append_block(context, helper, "oo_ok")?;
+        let oo_done = append_block(context, helper, "oo_done")?;
         let oi_loop = append_block(context, helper, "oi_loop")?;
         let oi_body = append_block(context, helper, "oi_body")?;
-        let oi_ok = append_block(context, helper, "oi_ok")?;
+        let oi_done = append_block(context, helper, "oi_done")?;
         let out_latch = append_block(context, helper, "out_latch")?;
         let ret_true = append_block(context, helper, "ret_true")?;
         let ret_false = append_block(context, helper, "ret_false")?;
@@ -456,8 +484,62 @@ unsafe fn emit_audio_ports_independent_call(
         let b = LLVMCreateBuilderInContext(context);
         let zero32 = LLVMConstInt(i32_ty, 0, 0);
         let one32 = LLVMConstInt(i32_ty, 1, 0);
+        let true_i1 = LLVMConstInt(i1_ty, 1, 0);
+        let false_i1 = LLVMConstInt(i1_ty, 0, 0);
 
+        // Quick O(N) check: when `n_in == n_out` and every `ins[k] == outs[k]`,
+        // verifying pairwise output disjointness already proves `(out[i], in[j])`
+        // is equal (`i == j`) or disjoint (`i != j`), skipping `oi_loop` entirely.
         LLVMPositionBuilderAtEnd(b, entry);
+        let same_count = LLVMBuildICmp(
+            b,
+            LLVMIntPredicate::LLVMIntEQ,
+            p_n_in,
+            p_n_out,
+            c"same_cnt".as_ptr(),
+        );
+        LLVMBuildCondBr(b, same_count, ip_loop, ip_done);
+
+        LLVMPositionBuilderAtEnd(b, ip_loop);
+        let ip_k = LLVMBuildPhi(b, i32_ty, c"ipk".as_ptr());
+        let ip_eq_phi = LLVMBuildPhi(b, i1_ty, c"ipeq".as_ptr());
+        let ip_end = LLVMBuildICmp(
+            b,
+            LLVMIntPredicate::LLVMIntUGE,
+            ip_k,
+            p_n_out,
+            c"ip_end".as_ptr(),
+        );
+        LLVMBuildCondBr(b, ip_end, ip_done, ip_body);
+
+        LLVMPositionBuilderAtEnd(b, ip_body);
+        let mut ip_idx = [ip_k];
+        let ip_in_p = LLVMBuildGEP2(b, ptr_ty, p_ins, ip_idx.as_mut_ptr(), 1, c"ipin".as_ptr());
+        let ip_out_p = LLVMBuildGEP2(b, ptr_ty, p_outs, ip_idx.as_mut_ptr(), 1, c"ipout".as_ptr());
+        let ip_in = LLVMBuildLoad2(b, ptr_ty, ip_in_p, c"ipia".as_ptr());
+        let ip_out = LLVMBuildLoad2(b, ptr_ty, ip_out_p, c"ipoa".as_ptr());
+        let ip_same = LLVMBuildICmp(
+            b,
+            LLVMIntPredicate::LLVMIntEQ,
+            ip_in,
+            ip_out,
+            c"ips".as_ptr(),
+        );
+        let ip_eq_next = LLVMBuildAnd(b, ip_eq_phi, ip_same, c"ipeqn".as_ptr());
+        let ip_k_next = LLVMBuildAdd(b, ip_k, one32, c"ipkn".as_ptr());
+        LLVMBuildBr(b, ip_loop);
+        let mut ipk_vals = [zero32, ip_k_next];
+        let mut ipk_bbs = [entry, ip_body];
+        LLVMAddIncoming(ip_k, ipk_vals.as_mut_ptr(), ipk_bbs.as_mut_ptr(), 2);
+        let mut ipe_vals = [true_i1, ip_eq_next];
+        let mut ipe_bbs = [entry, ip_body];
+        LLVMAddIncoming(ip_eq_phi, ipe_vals.as_mut_ptr(), ipe_bbs.as_mut_ptr(), 2);
+
+        LLVMPositionBuilderAtEnd(b, ip_done);
+        let exact_in_place = LLVMBuildPhi(b, i1_ty, c"exact_ip".as_ptr());
+        let mut ex_vals = [false_i1, ip_eq_phi];
+        let mut ex_bbs = [entry, ip_loop];
+        LLVMAddIncoming(exact_in_place, ex_vals.as_mut_ptr(), ex_bbs.as_mut_ptr(), 2);
         LLVMBuildBr(b, out_loop);
 
         // Outer loop over output channels `i = 0..n_out`.
@@ -480,9 +562,10 @@ unsafe fn emit_audio_ports_independent_call(
         let j0 = LLVMBuildAdd(b, i_phi, one32, c"j0".as_ptr());
         LLVMBuildBr(b, oo_loop);
 
-        // Output-output inner loop `j = i+1..n_out`.
+        // Branchless vectorizable output-output inner loop `j = i+1..n_out`.
         LLVMPositionBuilderAtEnd(b, oo_loop);
         let j_phi = LLVMBuildPhi(b, i32_ty, c"j".as_ptr());
+        let oo_ok_phi = LLVMBuildPhi(b, i1_ty, c"oo_ok".as_ptr());
         let j_done = LLVMBuildICmp(
             b,
             LLVMIntPredicate::LLVMIntUGE,
@@ -490,7 +573,7 @@ unsafe fn emit_audio_ports_independent_call(
             p_n_out,
             c"jd".as_ptr(),
         );
-        LLVMBuildCondBr(b, j_done, oi_loop, oo_body);
+        LLVMBuildCondBr(b, j_done, oo_done, oo_body);
 
         LLVMPositionBuilderAtEnd(b, oo_body);
         let mut idx_j = [j_phi];
@@ -510,18 +593,27 @@ unsafe fn emit_audio_ports_independent_call(
             c"disj".as_ptr(),
         );
         let ok = LLVMBuildOr(b, eq, disj, c"ok".as_ptr());
-        LLVMBuildCondBr(b, ok, oo_ok, ret_false);
-
-        LLVMPositionBuilderAtEnd(b, oo_ok);
+        let oo_ok_next = LLVMBuildAnd(b, oo_ok_phi, ok, c"oon".as_ptr());
         let j_next = LLVMBuildAdd(b, j_phi, one32, c"jn".as_ptr());
         LLVMBuildBr(b, oo_loop);
         let mut j_vals = [j0, j_next];
-        let mut j_bbs = [out_body, oo_ok];
+        let mut j_bbs = [out_body, oo_body];
         LLVMAddIncoming(j_phi, j_vals.as_mut_ptr(), j_bbs.as_mut_ptr(), 2);
+        let mut oo_vals = [true_i1, oo_ok_next];
+        let mut oo_bbs = [out_body, oo_body];
+        LLVMAddIncoming(oo_ok_phi, oo_vals.as_mut_ptr(), oo_bbs.as_mut_ptr(), 2);
 
-        // Output-input inner loop `k = 0..n_in`.
+        LLVMPositionBuilderAtEnd(b, oo_done);
+        let oo_skip_oi = append_block(context, helper, "oo_skip_oi")?;
+        LLVMBuildCondBr(b, oo_ok_phi, oo_skip_oi, ret_false);
+
+        LLVMPositionBuilderAtEnd(b, oo_skip_oi);
+        LLVMBuildCondBr(b, exact_in_place, out_latch, oi_loop);
+
+        // Branchless vectorizable output-input inner loop `k = 0..n_in`.
         LLVMPositionBuilderAtEnd(b, oi_loop);
         let k_phi = LLVMBuildPhi(b, i32_ty, c"k".as_ptr());
+        let oi_ok_phi = LLVMBuildPhi(b, i1_ty, c"oi_ok".as_ptr());
         let k_done = LLVMBuildICmp(
             b,
             LLVMIntPredicate::LLVMIntUGE,
@@ -529,7 +621,7 @@ unsafe fn emit_audio_ports_independent_call(
             p_n_in,
             c"kd".as_ptr(),
         );
-        LLVMBuildCondBr(b, k_done, out_latch, oi_body);
+        LLVMBuildCondBr(b, k_done, oi_done, oi_body);
 
         LLVMPositionBuilderAtEnd(b, oi_body);
         let mut idx_k = [k_phi];
@@ -549,27 +641,31 @@ unsafe fn emit_audio_ports_independent_call(
             c"disj2".as_ptr(),
         );
         let ok2 = LLVMBuildOr(b, eq2, disj2, c"ok2".as_ptr());
-        LLVMBuildCondBr(b, ok2, oi_ok, ret_false);
-
-        LLVMPositionBuilderAtEnd(b, oi_ok);
+        let oi_ok_next = LLVMBuildAnd(b, oi_ok_phi, ok2, c"oin".as_ptr());
         let k_next = LLVMBuildAdd(b, k_phi, one32, c"kn".as_ptr());
         LLVMBuildBr(b, oi_loop);
         let mut k_vals = [zero32, k_next];
-        let mut k_bbs = [oo_loop, oi_ok];
+        let mut k_bbs = [oo_skip_oi, oi_body];
         LLVMAddIncoming(k_phi, k_vals.as_mut_ptr(), k_bbs.as_mut_ptr(), 2);
+        let mut oi_vals = [true_i1, oi_ok_next];
+        let mut oi_bbs = [oo_skip_oi, oi_body];
+        LLVMAddIncoming(oi_ok_phi, oi_vals.as_mut_ptr(), oi_bbs.as_mut_ptr(), 2);
+
+        LLVMPositionBuilderAtEnd(b, oi_done);
+        LLVMBuildCondBr(b, oi_ok_phi, out_latch, ret_false);
 
         LLVMPositionBuilderAtEnd(b, out_latch);
         let i_next = LLVMBuildAdd(b, i_phi, one32, c"in".as_ptr());
         LLVMBuildBr(b, out_loop);
         let mut i_vals = [zero32, i_next];
-        let mut i_bbs = [entry, out_latch];
+        let mut i_bbs = [ip_done, out_latch];
         LLVMAddIncoming(i_phi, i_vals.as_mut_ptr(), i_bbs.as_mut_ptr(), 2);
 
         LLVMPositionBuilderAtEnd(b, ret_true);
-        LLVMBuildRet(b, LLVMConstInt(i1_ty, 1, 0));
+        LLVMBuildRet(b, true_i1);
 
         LLVMPositionBuilderAtEnd(b, ret_false);
-        LLVMBuildRet(b, LLVMConstInt(i1_ty, 0, 0));
+        LLVMBuildRet(b, false_i1);
 
         LLVMDisposeBuilder(b);
     }

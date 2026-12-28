@@ -1172,6 +1172,7 @@ mod tests {
                             statements: vec![s(StatementKind::Return { values: Vec::new() })],
                         },
                         else_block: Block::default(),
+                        settled_fallback: false,
                     }),
                     s(StatementKind::Assign {
                         destination: Place {

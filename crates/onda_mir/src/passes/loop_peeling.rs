@@ -160,6 +160,7 @@ impl<'a> Scan<'a> {
                     condition,
                     then_block,
                     else_block,
+                    ..
                 } => {
                     if let Some(Symbol::Test(origin, constant)) = Self::value(locals, *condition) {
                         self.predicates.insert((origin, constant));

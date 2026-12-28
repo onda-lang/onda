@@ -38,6 +38,7 @@ fn branch(then_block: Vec<Statement>, else_block: Vec<Statement>) -> Statement {
         else_block: Block {
             statements: else_block,
         },
+        settled_fallback: false,
     })
 }
 
@@ -139,6 +140,7 @@ fn aliased_loop(local: u32, escape_before_loop: bool) -> Program {
             condition: Value::Local(LocalId::new(3)),
             then_block: Block::default(),
             else_block: Block::default(),
+            settled_fallback: false,
         }),
         compare(0, CompareOp::Equal, 31),
         statement(StatementKind::If {
@@ -156,6 +158,7 @@ fn aliased_loop(local: u32, escape_before_loop: bool) -> Program {
                     },
                 )],
             },
+            settled_fallback: false,
         }),
     ]);
     process.body.statements.push(statement(StatementKind::Loop {

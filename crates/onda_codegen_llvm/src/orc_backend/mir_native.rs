@@ -576,9 +576,9 @@ unsafe fn aligned_region_layout(
         }
         // Group scalars and small state first so hot scalars pack into the
         // first cache lines with short base displacements, followed by medium
-        // arrays and finally large delay buffers staggered across 4 KiB
-        // cache-set / store-forwarding bins.
-        let bucket = if item_size <= 256 {
+        // 64B-aligned arrays in declaration order and finally large delay
+        // buffers staggered across 4 KiB cache-set / store-forwarding bins.
+        let bucket = if item_size < 256 {
             0
         } else if item_size < 4096 {
             1
@@ -598,6 +598,8 @@ unsafe fn aligned_region_layout(
     let mut size = 0usize;
     let mut region_alignment = 1usize;
     let mut used_large_bins: u32 = 0;
+    let mut used_array_start_bins: u64 = 0;
+    let mut used_array_span_bins: u64 = 0;
     for slot in slots {
         region_alignment = region_alignment.max(slot.align);
         size = align_up_checked(size, slot.align)?;
@@ -614,6 +616,44 @@ unsafe fn aligned_region_layout(
                 bin = ((size / 128) % 32) as u32;
             }
             used_large_bins |= 1u32 << bin;
+        } else if slot.size >= 256 && slot.align <= 64 {
+            // Once state spans multiple 4 KiB pages, stagger 64-byte-aligned
+            // arrays (`f32[64]`, `f64[64]`, etc.) across distinct 64-byte page
+            // offsets so parallel bank fields never collide on 4 KiB
+            // store-forwarding / cache-set boundaries. Track both occupied
+            // 64-byte line spans and starting bins so small gaps avoid partial
+            // overlap without wasting padding when a page fills.
+            let lines = slot.size.div_ceil(64).min(64) as u32;
+            let span_mask = |start_bin: u32| -> u64 {
+                if lines >= 64 {
+                    u64::MAX
+                } else {
+                    ((1u64 << lines) - 1).rotate_left(start_bin)
+                }
+            };
+            if size >= 4096 {
+                let start_bin = ((size / 64) % 64) as u32;
+                let span_shift = (0..32u32)
+                    .find(|&s| (used_array_span_bins & span_mask((start_bin + s) % 64)) == 0);
+                let shift = if let Some(s) = span_shift {
+                    s
+                } else {
+                    if used_array_start_bins == u64::MAX {
+                        used_array_start_bins = 0;
+                    }
+                    (0..64u32)
+                        .find(|&s| (used_array_start_bins & (1u64 << ((start_bin + s) % 64))) == 0)
+                        .unwrap_or(0)
+                };
+                if shift > 0 {
+                    size = size
+                        .checked_add((shift as usize) * 64)
+                        .ok_or_else(|| MirCodegenError::unsupported("ABI region size overflow"))?;
+                }
+            }
+            let bin = ((size / 64) % 64) as u32;
+            used_array_start_bins |= 1u64 << bin;
+            used_array_span_bins |= span_mask(bin);
         }
         offsets[slot.index] = size;
         size = size
@@ -857,13 +897,24 @@ impl<'a> ModuleEmitter<'a> {
         let ranges = program.ranges();
         let const_globals = build_const_globals(program, context, module)?;
         let buffer_map_globals = build_buffer_map_globals(program, context, module)?;
-        let functions = declare_functions(program, context, module, types, layouts)?;
+        let functions = declare_functions(
+            program,
+            context,
+            module,
+            types,
+            layouts,
+            options.target_tuning,
+        )?;
         let source_debug = options
             .source_locations
             .then(|| source_debug::SourceDebug::new(module, program, &functions));
         let host_alias_scopes = build_host_alias_scopes(context);
-        let state_alias_scopes =
-            state_alias::StateAliasScopes::new(context, program, &host_alias_scopes);
+        let state_alias_scopes = state_alias::StateAliasScopes::new(
+            context,
+            program,
+            &host_alias_scopes,
+            options.target_tuning,
+        );
         let range_metadata_kind = LLVMGetMDKindIDInContext(context, c"range".as_ptr(), 5);
         Ok(Self {
             program,
@@ -913,6 +964,7 @@ unsafe fn declare_functions(
     module: LLVMModuleRef,
     types: &LoweredTypes,
     layouts: &NativeLayouts,
+    target_tuning: target_tuning::TargetTuning,
 ) -> Result<Vec<FunctionDecl>, MirCodegenError> {
     let effects = program.effects();
     let program_ranges = program.ranges();
@@ -920,6 +972,7 @@ unsafe fn declare_functions(
     let void_ty = LLVMVoidTypeInContext(context);
     let i32_ty = LLVMInt32TypeInContext(context);
     let ptr_ty = LLVMPointerType(LLVMInt8TypeInContext(context), 0);
+    let process_helper_hints = process_helper_inline_hints(program);
     let mut declarations = Vec::with_capacity(program.functions.len());
     for (index, function) in program.functions.iter().enumerate() {
         let function_id = onda_mir::FunctionId::new(index as u32);
@@ -1047,6 +1100,21 @@ unsafe fn declare_functions(
             )?;
         }
         match function.attributes.inline {
+            onda_mir::InlineHint::Auto if process_helper_hints[index].is_some() => {
+                // `emit_specialized_process_function` duplicates the process body into
+                // `onda_process.full` and a cold `onda_process.segmented` fallback,
+                // doubling helper call counts and removing LLVM's single/last-use
+                // inlining bonus. Preserve single-caller inlining (`alwaysinline`) and
+                // boost multi-caller helpers (`inlinehint`) so hot process helpers
+                // stay inlined.
+                add_enum_attribute_at_index(
+                    context,
+                    value,
+                    llvm_sys::LLVMAttributeFunctionIndex,
+                    process_helper_hints[index].unwrap(),
+                    0,
+                )?;
+            }
             onda_mir::InlineHint::Auto => {}
             onda_mir::InlineHint::Always | onda_mir::InlineHint::Prefer => {
                 add_enum_attribute_at_index(
@@ -1094,7 +1162,16 @@ unsafe fn declare_functions(
                 // The processor ABI keeps state and parameter storage
                 // disjoint from all other memory accessed by the call.
                 add_enum_param_attribute(context, value, 1, "noalias")?;
-                if layouts.state.size > 0 {
+                // Only expose full-state `dereferenceable` on compact
+                // processors whose state fits in registers. On large branchy
+                // processors (`state.len() > per_slot_tbaa_limit`), marking
+                // `%state` dereferenceable lets LLVM LICM speculatively hoist
+                // 15-30 cold-branch state slots into spilled loop-carried PHIs
+                // across cold calls; unconditionally executed state slots still
+                // promote without this attribute.
+                if layouts.state.size > 0
+                    && program.state.len() <= target_tuning.per_slot_tbaa_limit()
+                {
                     add_enum_attribute_at_index(
                         context,
                         value,
@@ -1206,6 +1283,181 @@ unsafe fn declare_functions(
         declarations.push(FunctionDecl { value, ty: fn_ty });
     }
     Ok(declarations)
+}
+
+/// Computes compensating LLVM inline attributes for internal `FunctionKind::User`
+/// helpers with `InlineHint::Auto` reachable from `onda_process` when
+/// process-entry specialization (`onda_process.full` + `onda_process.segmented`)
+/// is active:
+/// - Large single-caller process-only helpers (which lose LLVM's single-use bonus
+///   when the process body is duplicated) get `alwaysinline` so hot kernels stay
+///   inlined in the sample loop.
+/// - Other process-only helpers get `inlinehint` so LLVM's bottom-up CGSCC
+///   pipeline still runs `FunctionAttrs`/`CVP` (preserving index-range proofs
+///   like `std::lookup::_wrap_index` -> `[0, len)`) before inlining them.
+/// - Helpers also called from `init`/`event` (e.g. cold `std::env` stage
+///   transitions) already had multiple callers without specialization and are
+///   left to LLVM's normal inlining cost model so cold setup paths do not bloat
+///   hot loops or defeat `SimpleLoopUnswitch`.
+fn process_helper_inline_hints(program: &Program) -> Vec<Option<&'static str>> {
+    let n = program.functions.len();
+    if program.config.block_size == 0 || n == 0 {
+        return vec![None; n];
+    }
+    let mut call_counts = vec![0usize; n];
+    let mut non_process_callers = vec![false; n];
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    fn count_statements(block: &Block) -> (usize, bool) {
+        let mut total = 0usize;
+        let mut has_loop = false;
+        for stmt in &block.statements {
+            total += 1;
+            match &stmt.kind {
+                StatementKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let (t_cnt, t_loop) = count_statements(then_block);
+                    let (e_cnt, e_loop) = count_statements(else_block);
+                    total += t_cnt + e_cnt;
+                    has_loop |= t_loop || e_loop;
+                }
+                StatementKind::Loop { body } => {
+                    let (b_cnt, _) = count_statements(body);
+                    total += b_cnt;
+                    has_loop = true;
+                }
+                _ => {}
+            }
+        }
+        (total, has_loop)
+    }
+
+    fn walk_block(
+        block: &Block,
+        caller: usize,
+        call_counts: &mut [usize],
+        callees: &mut [Vec<usize>],
+    ) {
+        for stmt in &block.statements {
+            match &stmt.kind {
+                StatementKind::Call { function, .. } => {
+                    let callee = function.index();
+                    if callee < call_counts.len() {
+                        call_counts[callee] = call_counts[callee].saturating_add(1);
+                        callees[caller].push(callee);
+                    }
+                }
+                StatementKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    walk_block(then_block, caller, call_counts, callees);
+                    walk_block(else_block, caller, call_counts, callees);
+                }
+                StatementKind::Loop { body } => {
+                    walk_block(body, caller, call_counts, callees);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut reachable = vec![false; n];
+    let mut worklist = Vec::new();
+    let mut non_proc_worklist = Vec::new();
+    for (index, function) in program.functions.iter().enumerate() {
+        walk_block(&function.body, index, &mut call_counts, &mut callees);
+        if matches!(function.kind, FunctionKind::Process) {
+            reachable[index] = true;
+            worklist.push(index);
+        } else if !matches!(function.kind, FunctionKind::User) {
+            non_proc_worklist.push(index);
+        }
+    }
+    while let Some(cur) = worklist.pop() {
+        for &callee in &callees[cur] {
+            if !reachable[callee] {
+                reachable[callee] = true;
+                worklist.push(callee);
+            }
+        }
+    }
+    while let Some(cur) = non_proc_worklist.pop() {
+        for &callee in &callees[cur] {
+            if !non_process_callers[callee] {
+                non_process_callers[callee] = true;
+                non_proc_worklist.push(callee);
+            }
+        }
+    }
+
+    let stmt_info: Vec<(usize, bool)> = program
+        .functions
+        .iter()
+        .map(|f| count_statements(&f.body))
+        .collect();
+    // Reserve `alwaysinline` for single-caller process-only kernels that are
+    // genuinely too large for `inlinehint` (contain a loop or > 120 MIR
+    // statements, e.g. `std::fft::RealTransform.forward` -> `_forward_loaded_real`).
+    // Straight-line medium helpers (e.g. `std::smoothing::_Transition::State.advance`)
+    // keep `inlinehint` so `always-inline` does not expand their control flow into
+    // `onda_process` before `cgscc(inline)` computes callsite block frequencies
+    // (which would slash hot-callsite thresholds for sibling calls such as
+    // `ADSR.begin_stage` inside polyphonic voice banks).
+    let needs_forced_inline = |root: usize| -> bool {
+        let mut seen = vec![false; n];
+        let mut stack = vec![root];
+        seen[root] = true;
+        while let Some(cur) = stack.pop() {
+            let (stmts, has_loop) = stmt_info[cur];
+            if has_loop || stmts > 120 {
+                return true;
+            }
+            for &callee in &callees[cur] {
+                if !seen[callee] {
+                    seen[callee] = true;
+                    stack.push(callee);
+                }
+            }
+        }
+        false
+    };
+
+    (0..n)
+        .map(|index| {
+            let function = &program.functions[index];
+            if matches!(function.kind, FunctionKind::User)
+                && function.attributes.inline == onda_mir::InlineHint::Auto
+                && reachable[index]
+                && call_counts[index] > 0
+            {
+                if !non_process_callers[index] {
+                    let needs_always = call_counts[index] == 1 && needs_forced_inline(index);
+                    Some(if needs_always {
+                        "alwaysinline"
+                    } else {
+                        "inlinehint"
+                    })
+                } else if call_counts[index] == 1 {
+                    // Single-call-site MIR helpers reachable from both `init`/`event`
+                    // and `onda_process` can lose LLVM's `LastCallToStaticBonus` when
+                    // `init`/`event` simplifies away and both `full` + `segmented`
+                    // retain a call (e.g. `wavefolder`). Give them `inlinehint`
+                    // (never `alwaysinline`) while leaving multi-caller cold helpers
+                    // (e.g. `ADSR.begin_stage`) to LLVM's normal cost model.
+                    Some("inlinehint")
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 fn analyzed_integer_value_range(range: onda_mir::IntegerRange) -> onda_mir::ValueRange {
@@ -1654,8 +1906,6 @@ unsafe fn declare_process_helper(
     module: &ModuleEmitter<'_>,
     function_index: usize,
     name: &str,
-    inline_attr: &str,
-    cold: bool,
 ) -> Result<FunctionDecl, MirCodegenError> {
     let base_decl = module.functions[function_index];
     let c_name = CString::new(name)
@@ -1666,25 +1916,24 @@ unsafe fn declare_process_helper(
             "failed to declare helper {name}"
         )));
     }
-    LLVMSetLinkage(value, LLVMLinkage::LLVMInternalLinkage);
+    // Keep the 12-parameter process ABI intact across Stage 1–3 IPO passes
+    // (especially DeadArgumentElimination) so all Stage 2 and post-O3 DSP
+    // passes optimize both `onda_process.full` and `onda_process.segmented`.
+    // `finalize_specialized_process_dispatch` restores `internal` linkage and
+    // trims trailing unused parameters once DSP passes finish so `onda_process`
+    // lowers to a zero-frame 7-instruction sibling tail-call dispatcher across
+    // Linux x86-64, Windows x64, and macOS ARM64.
+    LLVMSetLinkage(value, LLVMLinkage::LLVMExternalLinkage);
+    LLVMSetVisibility(value, llvm_sys::LLVMVisibility::LLVMHiddenVisibility);
     let context = module.context;
     let function_id = onda_mir::FunctionId::new(function_index as u32);
     let function_effects = module.effects.function(function_id);
-    for attribute in ["nounwind", "nofree", "nosync", inline_attr] {
+    for attribute in ["nounwind", "nofree", "nosync", "noinline"] {
         add_enum_attribute_at_index(
             context,
             value,
             llvm_sys::LLVMAttributeFunctionIndex,
             attribute,
-            0,
-        )?;
-    }
-    if cold {
-        add_enum_attribute_at_index(
-            context,
-            value,
-            llvm_sys::LLVMAttributeFunctionIndex,
-            "cold",
             0,
         )?;
     }
@@ -1722,7 +1971,9 @@ unsafe fn declare_process_helper(
         "align",
         module.layouts.state.alignment as u64,
     )?;
-    if module.layouts.state.size > 0 {
+    if module.layouts.state.size > 0
+        && module.program.state.len() <= module.target_tuning.per_slot_tbaa_limit()
+    {
         add_enum_attribute_at_index(
             context,
             value,
@@ -1731,20 +1982,12 @@ unsafe fn declare_process_helper(
             module.layouts.state.size as u64,
         )?;
     }
-    if cold {
-        // The `noinline` segmented fallback needs its own parameter `noalias`
-        // attributes; the `alwaysinline` full-block helper inherits them from
-        // `onda_process` directly without generating extra inlined alias scopes.
-        add_enum_param_attribute(context, value, 1, "noalias")?;
-        for attribute in ["noalias", "readonly"] {
-            add_enum_param_attribute(context, value, 2, attribute)?;
-            add_enum_param_attribute(context, value, 3, attribute)?;
-        }
-        add_enum_param_attribute(context, value, 4, "noalias")?;
-    } else {
-        add_enum_param_attribute(context, value, 2, "readonly")?;
-        add_enum_param_attribute(context, value, 3, "readonly")?;
+    add_enum_param_attribute(context, value, 1, "noalias")?;
+    for attribute in ["noalias", "readonly"] {
+        add_enum_param_attribute(context, value, 2, attribute)?;
+        add_enum_param_attribute(context, value, 3, attribute)?;
     }
+    add_enum_param_attribute(context, value, 4, "noalias")?;
     if module.layouts.params.size > 0 {
         add_enum_attribute_at_index(
             context,
@@ -1756,6 +1999,20 @@ unsafe fn declare_process_helper(
     }
     for parameter in [5_u32, 6, 7] {
         add_enum_param_attribute(context, value, parameter, "noundef")?;
+    }
+    if let Some(fn_ranges) = module.ranges.function(function_id) {
+        for (parameter, llvm_index) in [5_u32, 6, 7].into_iter().enumerate() {
+            let Some(range) = fn_ranges.parameter(onda_mir::ParameterId::new(parameter as u32))
+            else {
+                continue;
+            };
+            add_integer_range_attribute(
+                context,
+                value,
+                llvm_index,
+                analyzed_integer_value_range(range),
+            )?;
+        }
     }
     Ok(FunctionDecl {
         value,
@@ -1771,13 +2028,7 @@ unsafe fn emit_specialized_process_function(
     let declaration = module.functions[function_index];
     let block_size = module.program.config.block_size;
 
-    let full_decl = declare_process_helper(
-        module,
-        function_index,
-        "onda_process.full",
-        "alwaysinline",
-        false,
-    )?;
+    let full_decl = declare_process_helper(module, function_index, "onda_process.full")?;
     let full_debug_scope = module.source_debug.as_ref().map(|debug| {
         debug.attach_helper_subprogram(function, full_decl.value, "onda_process.full")
     });
@@ -1793,13 +2044,7 @@ unsafe fn emit_specialized_process_function(
         }),
     )?;
 
-    let seg_decl = declare_process_helper(
-        module,
-        function_index,
-        "onda_process.segmented",
-        "noinline",
-        true,
-    )?;
+    let seg_decl = declare_process_helper(module, function_index, "onda_process.segmented")?;
     emit_function_body_into(module, function_index, seg_decl, None, None)?;
 
     let builder = LLVMCreateBuilderInContext(module.context);
@@ -1847,7 +2092,11 @@ unsafe fn emit_specialized_process_function(
             c"is_full_a".as_ptr(),
         );
         let is_full = LLVMBuildAnd(builder, is_full_a, is_full_flags, c"is_full_block".as_ptr());
-        LLVMBuildCondBr(builder, is_full, full_bb, seg_bb);
+        let dispatch_br = LLVMBuildCondBr(builder, is_full, full_bb, seg_bb);
+        // Full-block calls (`start == 0, frames == block_size, FULL_BLOCK`) are
+        // the dominant steady-state path; without branch weights LLVM splits entry
+        // frequency 50/50 and halves hot-callsite BFI across the entire sample loop.
+        inline_math::mark_likely_branch(module.context, dispatch_br);
 
         let mut args = [null_mut(); 12];
         for (i, slot) in args.iter_mut().enumerate() {
@@ -1863,6 +2112,7 @@ unsafe fn emit_specialized_process_function(
             args.len() as u32,
             c"full_status".as_ptr(),
         );
+        LLVMSetTailCall(full_call, 1);
         LLVMBuildRet(builder, full_call);
 
         LLVMPositionBuilderAtEnd(builder, seg_bb);
@@ -3216,10 +3466,9 @@ fn compile_native_jit(
                 target_machine.get(),
                 super::jit_utils::map_opt_level(options.opt_level),
                 options.fast_math,
-                layouts.state.size > 0,
-                layouts.input_count + layouts.output_count >= 4,
+                options.math,
+                &layouts,
                 program.config.block_size,
-                &layouts.unit_interval_state_offsets,
             )?;
             vector_math::register_scalar_math(lljit)?;
 

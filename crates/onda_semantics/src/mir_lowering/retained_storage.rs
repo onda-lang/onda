@@ -370,6 +370,7 @@ impl Planner<'_> {
                                 statements: vec![assign],
                             },
                             else_block: MirBlock::default(),
+                            settled_fallback: false,
                         },
                         source,
                     });
@@ -556,6 +557,7 @@ impl Planner<'_> {
                     condition,
                     then_block,
                     else_block,
+                    ..
                 } => {
                     let restored_then = self.reconstruct(then_block)?;
                     let restored_else = self.reconstruct(else_block)?;
@@ -568,6 +570,7 @@ impl Planner<'_> {
                                 condition: selected,
                                 then_block: restored_then,
                                 else_block: restored_else,
+                                settled_fallback: false,
                             },
                             source,
                         });

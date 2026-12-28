@@ -5,6 +5,7 @@ use crate::{RuntimeError, RuntimeState};
 mod buffer_maps;
 mod control_flow;
 mod dsp_optimizations;
+mod perf_regressions;
 mod reference_alignment;
 mod structured_data;
 
@@ -12,6 +13,22 @@ use onda_frontend::parse_program;
 use onda_semantics::{
     analyze_with_options, lower_program_to_optimized_mir, AnalysisOptions, TypedProgram,
 };
+
+fn defined_fn_ir<'a>(ir: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("@{name}(");
+    ir.split("define ").skip(1).find(|chunk| {
+        chunk
+            .lines()
+            .next()
+            .is_some_and(|header| header.contains(&needle))
+    })
+}
+
+fn process_full_ir(ir: &str) -> &str {
+    defined_fn_ir(ir, "onda_process.full")
+        .or_else(|| defined_fn_ir(ir, "onda_process"))
+        .expect("IR should contain @onda_process.full or @onda_process definition")
+}
 
 fn source_program(source: &str, block_size: usize) -> (TypedProgram, Program) {
     let parsed = parse_program(source).expect("source should parse");
@@ -2382,10 +2399,7 @@ sample:
     )
     .expect("direct buffer reads should emit LLVM IR");
 
-    let process_ir = ir
-        .split("define ")
-        .find(|section| section.contains("@onda_process("))
-        .expect("IR should contain @onda_process");
+    let process_ir = process_full_ir(&ir);
     for (name, load) in [
         ("read pointer", "buffer_ptr"),
         ("frame count", "buffer_frames"),
@@ -2475,10 +2489,7 @@ sample:
     )
     .expect("buffer collection reads should emit LLVM IR");
 
-    let process_ir = ir
-        .split("define ")
-        .find(|section| section.contains("@onda_process("))
-        .expect("IR should contain @onda_process");
+    let process_ir = process_full_ir(&ir);
     for (name, load, expected) in [
         ("read pointer", "buffer_ptr", 3),
         ("frame count", "buffer_frames", 3),
@@ -2541,10 +2552,7 @@ sample:
     )
     .expect("forwarded buffer collection reads should emit LLVM IR");
 
-    let process_ir = ir
-        .split("define ")
-        .find(|section| section.contains("@onda_process("))
-        .expect("IR should contain @onda_process");
+    let process_ir = process_full_ir(&ir);
     for (name, load) in [
         ("read pointer", "buffer_ptr"),
         ("frame count", "buffer_frames"),

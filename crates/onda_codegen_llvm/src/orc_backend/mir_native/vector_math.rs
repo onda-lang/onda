@@ -328,6 +328,30 @@ pub(super) unsafe fn emit_call(
         onda_mir::Intrinsic::Pow => "pow",
         _ => return Ok(None),
     };
+    emit_base_call(context, module, builder, library, base, scalar, args).map(Some)
+}
+
+pub(super) unsafe fn emit_exp2_call(
+    context: LLVMContextRef,
+    module: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    library: Library,
+    scalar: ScalarType,
+    arg: LLVMValueRef,
+) -> Result<LLVMValueRef, MirCodegenError> {
+    let mut args = [arg];
+    emit_base_call(context, module, builder, library, "exp2", scalar, &mut args)
+}
+
+unsafe fn emit_base_call(
+    context: LLVMContextRef,
+    module: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    library: Library,
+    base: &str,
+    scalar: ScalarType,
+    args: &mut [LLVMValueRef],
+) -> Result<LLVMValueRef, MirCodegenError> {
     let name = if scalar == ScalarType::F32 {
         format!("{base}f")
     } else {
@@ -392,5 +416,5 @@ pub(super) unsafe fn emit_call(
         mappings.len() as u32,
     );
     LLVMAddCallSiteAttribute(call, llvm_sys::LLVMAttributeFunctionIndex, attribute);
-    Ok(Some(call))
+    Ok(call)
 }

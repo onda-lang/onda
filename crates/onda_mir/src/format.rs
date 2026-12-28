@@ -400,9 +400,11 @@ impl<'a> Formatter<'a> {
                 condition,
                 then_block,
                 else_block,
+                settled_fallback,
             } => {
+                let tag = if *settled_fallback { " settled" } else { "" };
                 self.line(format_args!(
-                    "{pad}if {}{source} {{",
+                    "{pad}if{tag} {}{source} {{",
                     format_value(*condition)
                 ));
                 self.format_block(then_block, indent + 1);
@@ -1143,6 +1145,7 @@ mod tests {
                     }],
                 },
                 else_block: Block::default(),
+                settled_fallback: false,
             },
             source: SourceSpan::UNKNOWN,
         });

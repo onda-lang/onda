@@ -1306,6 +1306,7 @@ impl FunctionLowerer<'_> {
                 condition: done,
                 then_block: exit,
                 else_block: MirBlock::default(),
+                settled_fallback: false,
             },
             loc.clone(),
         );

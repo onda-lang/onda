@@ -82,6 +82,7 @@ fn joins_and_loop_carried_values_are_not_reused() {
                 statements: vec![assign(0, Rvalue::Use(float(4.0)))],
             },
             else_block: Block::default(),
+            settled_fallback: false,
         }),
         product(2),
         statement(StatementKind::Loop {

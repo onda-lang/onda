@@ -558,6 +558,7 @@ impl Proof<'_, '_> {
                     condition,
                     then_block,
                     else_block,
+                    ..
                 } => {
                     if !self.branch(*condition, then_block, else_block, env) {
                         return false;

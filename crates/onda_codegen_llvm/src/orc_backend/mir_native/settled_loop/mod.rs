@@ -27,7 +27,7 @@ mod versioning;
 pub(super) use cfg::{
     can_wire_exit_edge, find_innermost_loops, fn_name, header_phis, is_defined_in_loop,
     is_volatile_or_atomic, phi_incoming_for, redirect_terminator_target, replace_phi_incoming_edge,
-    wire_exit_edge, SimpleLoop,
+    retarget_header_phis, wire_exit_edge, SimpleLoop,
 };
 pub(super) use pointwise::{
     expand_vector_reductions_in_block, parallelize_stateless_pointwise_loops,
@@ -38,10 +38,11 @@ pub(super) use state_promote::{
 
 use cfg::{is_fp_scalar_or_vec, loop_instruction_count};
 use pointwise::parallelize_pure_pointwise_settled_loop;
-use state_promote::promote_constant_state_slots;
+use state_promote::{promote_constant_state_slots, promote_invariant_branch_state_flags};
 use versioning::{
-    detect_error_decay, peel_invariant_assigned_loop, repair_error_smoother_reassoc_in_blocks,
-    repair_prepeeled_error_reassoc, version_invariant_assigned_loop, version_settled_loop,
+    detect_error_decay, inv_phi_controls_loop_branch, peel_invariant_assigned_loop,
+    repair_error_smoother_reassoc_in_blocks, repair_prepeeled_error_reassoc,
+    specialize_invariant_bypass_loop, version_invariant_assigned_loop, version_settled_loop,
 };
 
 /// Run state promotion, pre-sample-0 invariant-assigned versioning, and
@@ -53,6 +54,7 @@ pub(super) unsafe fn optimize_settled_loops(
     opt_level: LLVMCodeGenOptLevel,
     fast_math: bool,
     block_size: u32,
+    target_tuning: super::target_tuning::TargetTuning,
 ) -> Result<bool, MirCodegenError> {
     if opt_level == LLVMCodeGenOptLevel::LLVMCodeGenLevelNone {
         return Ok(false);
@@ -72,7 +74,8 @@ pub(super) unsafe fn optimize_settled_loops(
                 let mut did = false;
                 for lp in &loops {
                     if promoted_headers.insert(lp.header)
-                        && promote_constant_state_slots(context, function, lp)
+                        && (promote_constant_state_slots(context, function, lp)
+                            || promote_invariant_branch_state_flags(context, function, lp))
                     {
                         promoted_any = true;
                         phase_a_changed = true;
@@ -94,7 +97,7 @@ pub(super) unsafe fn optimize_settled_loops(
     // targets in `filter_bank`) before invariant-assigned versioning runs.
     if promoted_any {
         let options = LLVMCreatePassBuilderOptions();
-        LLVMPassBuilderOptionsSetLicmMssaOptCap(options, 512);
+        super::pipeline::apply_licm_tuning(options, target_tuning, Some(512));
         let error = LLVMRunPasses(
             module,
             c"function(loop-simplify,lcssa,loop-mssa(licm),instcombine<no-verify-fixpoint>,dce)"
@@ -203,7 +206,9 @@ pub(super) unsafe fn optimize_settled_loops(
                         changed_any = true;
                         did = true;
                         break;
-                    } else if peel_invariant_assigned_loop(context, lp) {
+                    } else if (compact || lp.blocks.len() == 1 || inv_phi_controls_loop_branch(lp))
+                        && peel_invariant_assigned_loop(context, lp)
+                    {
                         phase_a_changed = true;
                         changed_any = true;
                         did = true;
@@ -343,7 +348,7 @@ pub(super) unsafe fn optimize_settled_loops(
             let options = LLVMCreatePassBuilderOptions();
             LLVMPassBuilderOptionsSetLoopVectorization(options, 1);
             LLVMPassBuilderOptionsSetLoopInterleaving(options, 1);
-            LLVMPassBuilderOptionsSetLicmMssaOptCap(options, 512);
+            super::pipeline::apply_licm_tuning(options, target_tuning, Some(512));
             let error = LLVMRunPassesOnFunction(
                 func,
                 c"loop-simplify,lcssa,loop-mssa(licm),gvn,instcombine<no-verify-fixpoint>,loop-mssa(licm),loop-vectorize<no-interleave-forced-only;no-vectorize-forced-only>,instcombine<no-verify-fixpoint>,dce"
@@ -360,6 +365,63 @@ pub(super) unsafe fn optimize_settled_loops(
                     ),
                 ));
             }
+        }
+    }
+
+    // Pass C: specialize settled/sample loops whose internal branches are all
+    // loop-invariant diamonds guarding expensive math calls (e.g. `autopan`'s
+    // `if sh != 0.0: tanh(...)` and `if !phase_settled: cos/sin(...)`), folding
+    // the bypass fast path into a single vectorizable block.
+    let mut unswitched_any = false;
+    let mut function = LLVMGetFirstFunction(module);
+    while !function.is_null() {
+        if is_process_function(function) {
+            let mut handled_unsw = HashSet::new();
+            loop {
+                let loops = find_innermost_loops(function);
+                let mut did = false;
+                for lp in &loops {
+                    if !handled_unsw.insert(lp.header) {
+                        continue;
+                    }
+                    if super::loop_cost::loop_blocks_have_tag(
+                        context,
+                        &lp.blocks,
+                        "onda.settled_fallback",
+                    ) {
+                        continue;
+                    }
+                    if let Some(new_header) = specialize_invariant_bypass_loop(context, lp) {
+                        handled_unsw.insert(new_header);
+                        unswitched_any = true;
+                        changed_any = true;
+                        did = true;
+                        break;
+                    }
+                }
+                if !did {
+                    break;
+                }
+            }
+        }
+        function = LLVMGetNextFunction(function);
+    }
+    if unswitched_any {
+        let options = LLVMCreatePassBuilderOptions();
+        let error = LLVMRunPasses(
+            module,
+            c"function(simplifycfg,instcombine<no-verify-fixpoint>,dce)".as_ptr(),
+            target_machine,
+            options,
+        );
+        LLVMDisposePassBuilderOptions(options);
+        if !error.is_null() {
+            return Err(codegen_diagnostic(
+                super::super::jit_utils::llvm_error_to_diag(
+                    "failed to simplify invariant-bypass specialized loops",
+                    error,
+                ),
+            ));
         }
     }
 
