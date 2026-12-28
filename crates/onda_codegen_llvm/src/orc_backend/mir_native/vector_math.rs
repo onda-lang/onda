@@ -142,8 +142,10 @@ unsafe fn function_name(function: LLVMValueRef) -> String {
     String::from_utf8_lossy(std::slice::from_raw_parts(name.cast::<u8>(), len)).into_owned()
 }
 
-/// LLVM can introduce exp2 after VFABI mapping (notably for pow(2, x)).
-/// Resolve only legal fixed-width variants after application optimization so
+/// LLVM can introduce exp2 after VFABI mapping (notably for pow(2, x)), and
+/// loop/epilogue vectorizers may choose widths narrower or wider than the
+/// bundled SLEEF variants (for example `<2 x float>` epilogues on AArch64 NEON).
+/// Resolve every fixed-width vector exp2 after application optimization so
 /// neither another intrinsic rewrite nor fast math can alter the helper body.
 unsafe fn resolve_vector_exp2(module: LLVMModuleRef, target: LLVMTargetMachineRef) {
     let triple = CStr::from_ptr(LLVMGetTarget(module)).to_string_lossy();
@@ -155,6 +157,8 @@ unsafe fn resolve_vector_exp2(module: LLVMModuleRef, target: LLVMTargetMachineRe
         .iter()
         .find(|entry| entry.0 == "exp2")
         .unwrap();
+    let context = LLVMGetModuleContext(module);
+    let i32_ty = LLVMInt32TypeInContext(context);
     let intrinsic = LLVMLookupIntrinsicID(c"llvm.exp2".as_ptr(), 9);
     let mut function = LLVMGetFirstFunction(module);
     while !function.is_null() {
@@ -163,34 +167,279 @@ unsafe fn resolve_vector_exp2(module: LLVMModuleRef, target: LLVMTargetMachineRe
             let signature = LLVMGlobalGetValueType(function);
             let vector = LLVMGetReturnType(signature);
             if LLVMGetTypeKind(vector) == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind {
-                let scalar = match LLVMGetTypeKind(LLVMGetElementType(vector)) {
-                    llvm_sys::LLVMTypeKind::LLVMFloatTypeKind => Some(('f', 4)),
-                    llvm_sys::LLVMTypeKind::LLVMDoubleTypeKind => Some(('d', 8)),
+                let elem_ty = LLVMGetElementType(vector);
+                let scalar = match LLVMGetTypeKind(elem_ty) {
+                    llvm_sys::LLVMTypeKind::LLVMFloatTypeKind => Some(('f', 4u32)),
+                    llvm_sys::LLVMTypeKind::LLVMDoubleTypeKind => Some(('d', 8u32)),
                     _ => None,
                 };
                 if let Some((precision, bytes)) = scalar {
                     let lanes = LLVMGetVectorSize(vector);
-                    if let Some(&(isa, _)) = library
+                    let variants = library
                         .variants
                         .iter()
                         .flatten()
-                        .find(|(_, width)| *width == lanes * bytes)
+                        .copied()
+                        .filter(|&(_, width)| width >= bytes && width % bytes == 0)
+                        .collect::<Vec<_>>();
+                    if let Some(&(isa, _)) =
+                        variants.iter().find(|(_, width)| *width == lanes * bytes)
                     {
-                        let name =
-                            CString::new(format!("Sleef_exp2{precision}{lanes}_{accuracy}{isa}"))
-                                .unwrap();
-                        let mut helper = LLVMGetNamedFunction(module, name.as_ptr());
-                        if helper.is_null() {
-                            helper = LLVMAddFunction(module, name.as_ptr(), signature);
-                        }
+                        let helper = get_or_declare_sleef_exp2(
+                            module, signature, precision, lanes, accuracy, isa,
+                        );
                         // Keep call-site FP flags and locations; link_helpers
                         // resolves the definition and sets its private ABI.
                         LLVMReplaceAllUsesWith(function, helper);
+                        if LLVMGetFirstUse(function).is_null() {
+                            LLVMDeleteFunction(function);
+                        }
+                    } else if lanes >= 2 {
+                        let chosen = variants
+                            .iter()
+                            .copied()
+                            .filter(|&(_, width)| width / bytes >= lanes)
+                            .min_by_key(|&(_, width)| width)
+                            .or_else(|| variants.iter().copied().max_by_key(|&(_, width)| width));
+                        if let Some((isa, variant_bytes)) = chosen {
+                            let variant_lanes = variant_bytes / bytes;
+                            let helper_vec_ty = LLVMVectorType(elem_ty, variant_lanes);
+                            let mut helper_params = [helper_vec_ty];
+                            let helper_sig =
+                                LLVMFunctionType(helper_vec_ty, helper_params.as_mut_ptr(), 1, 0);
+                            let helper = get_or_declare_sleef_exp2(
+                                module,
+                                helper_sig,
+                                precision,
+                                variant_lanes,
+                                accuracy,
+                                isa,
+                            );
+                            rewrite_mismatched_vector_exp2_calls(
+                                context,
+                                i32_ty,
+                                function,
+                                vector,
+                                lanes,
+                                helper,
+                                helper_sig,
+                                helper_vec_ty,
+                                variant_lanes,
+                            );
+                            if LLVMGetFirstUse(function).is_null() {
+                                LLVMDeleteFunction(function);
+                            }
+                        }
                     }
                 }
             }
         }
         function = next;
+    }
+}
+
+unsafe fn get_or_declare_sleef_exp2(
+    module: LLVMModuleRef,
+    signature: LLVMTypeRef,
+    precision: char,
+    lanes: u32,
+    accuracy: &str,
+    isa: &str,
+) -> LLVMValueRef {
+    let name = CString::new(format!("Sleef_exp2{precision}{lanes}_{accuracy}{isa}")).unwrap();
+    let existing = LLVMGetNamedFunction(module, name.as_ptr());
+    if !existing.is_null() {
+        return existing;
+    }
+    LLVMAddFunction(module, name.as_ptr(), signature)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn rewrite_mismatched_vector_exp2_calls(
+    context: LLVMContextRef,
+    i32_ty: LLVMTypeRef,
+    intrinsic_fn: LLVMValueRef,
+    orig_vec_ty: LLVMTypeRef,
+    lanes: u32,
+    helper: LLVMValueRef,
+    helper_sig: LLVMTypeRef,
+    helper_vec_ty: LLVMTypeRef,
+    variant_lanes: u32,
+) {
+    let mut calls = Vec::new();
+    let mut usage = LLVMGetFirstUse(intrinsic_fn);
+    while !usage.is_null() {
+        let call = LLVMIsACallInst(LLVMGetUser(usage));
+        if !call.is_null()
+            && LLVMGetCalledValue(call) == intrinsic_fn
+            && LLVMGetNumArgOperands(call) == 1
+        {
+            calls.push(call);
+        }
+        usage = LLVMGetNextUse(usage);
+    }
+    if calls.is_empty() {
+        return;
+    }
+
+    let zero_pad = LLVMConstNull(orig_vec_ty);
+    let helper_poison = LLVMGetPoison(helper_vec_ty);
+    let builder = OwnedLlvm::new(LLVMCreateBuilderInContext(context), LLVMDisposeBuilder);
+
+    for call in calls {
+        LLVMPositionBuilderBefore(builder.get(), call);
+        let dbg = llvm_sys::debuginfo::LLVMInstructionGetDebugLoc(call);
+        LLVMSetCurrentDebugLocation2(builder.get(), dbg);
+        let fmf = super::llvm_ir_utils::get_fast_math_flags(call);
+        let is_tail = LLVMIsTailCall(call);
+        let arg = LLVMGetOperand(call, 0);
+
+        let result = if lanes < variant_lanes {
+            // Pad unused lanes with +0.0 (exact, exception-free) and call the
+            // narrowest bundled SLEEF variant, then truncate back to `lanes`.
+            let mut pad_idx = (0..variant_lanes)
+                .map(|j| LLVMConstInt(i32_ty, u64::from(j.min(lanes)), 0))
+                .collect::<Vec<_>>();
+            let pad_mask = LLVMConstVector(pad_idx.as_mut_ptr(), variant_lanes);
+            let padded = LLVMBuildShuffleVector(
+                builder.get(),
+                arg,
+                zero_pad,
+                pad_mask,
+                c"exp2.pad".as_ptr(),
+            );
+            let mut call_args = [padded];
+            let wide_res = LLVMBuildCall2(
+                builder.get(),
+                helper_sig,
+                helper,
+                call_args.as_mut_ptr(),
+                1,
+                c"exp2.vec".as_ptr(),
+            );
+            if fmf != 0 {
+                LLVMSetFastMathFlags(wide_res, fmf);
+            }
+            if is_tail != 0 {
+                LLVMSetTailCall(wide_res, 1);
+            }
+            let mut trunc_idx = (0..lanes)
+                .map(|j| LLVMConstInt(i32_ty, u64::from(j), 0))
+                .collect::<Vec<_>>();
+            let trunc_mask = LLVMConstVector(trunc_idx.as_mut_ptr(), lanes);
+            LLVMBuildShuffleVector(
+                builder.get(),
+                wide_res,
+                helper_poison,
+                trunc_mask,
+                c"exp2.trunc".as_ptr(),
+            )
+        } else {
+            // Split wider vectors into `variant_lanes`-wide chunks (zero-padding
+            // any trailing partial chunk) and concatenate the results.
+            let chunk_count = lanes.div_ceil(variant_lanes);
+            let mut chunk_results = Vec::with_capacity(chunk_count as usize);
+            for chunk in 0..chunk_count {
+                let start = chunk * variant_lanes;
+                let mut slice_idx = (0..variant_lanes)
+                    .map(|j| {
+                        let lane = start + j;
+                        LLVMConstInt(
+                            i32_ty,
+                            u64::from(if lane < lanes { lane } else { lanes }),
+                            0,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let slice_mask = LLVMConstVector(slice_idx.as_mut_ptr(), variant_lanes);
+                let slice = LLVMBuildShuffleVector(
+                    builder.get(),
+                    arg,
+                    zero_pad,
+                    slice_mask,
+                    c"exp2.slice".as_ptr(),
+                );
+                let mut call_args = [slice];
+                let chunk_res = LLVMBuildCall2(
+                    builder.get(),
+                    helper_sig,
+                    helper,
+                    call_args.as_mut_ptr(),
+                    1,
+                    c"exp2.vec".as_ptr(),
+                );
+                if fmf != 0 {
+                    LLVMSetFastMathFlags(chunk_res, fmf);
+                }
+                if is_tail != 0 {
+                    LLVMSetTailCall(chunk_res, 1);
+                }
+                chunk_results.push(chunk_res);
+            }
+            if chunk_results.len() == 2 && lanes <= 2 * variant_lanes {
+                let mut cat_idx = (0..lanes)
+                    .map(|j| LLVMConstInt(i32_ty, u64::from(j), 0))
+                    .collect::<Vec<_>>();
+                let cat_mask = LLVMConstVector(cat_idx.as_mut_ptr(), lanes);
+                LLVMBuildShuffleVector(
+                    builder.get(),
+                    chunk_results[0],
+                    chunk_results[1],
+                    cat_mask,
+                    c"exp2.cat".as_ptr(),
+                )
+            } else {
+                let mut init_idx = (0..lanes)
+                    .map(|j| {
+                        LLVMConstInt(i32_ty, u64::from(if j < variant_lanes { j } else { 0 }), 0)
+                    })
+                    .collect::<Vec<_>>();
+                let init_mask = LLVMConstVector(init_idx.as_mut_ptr(), lanes);
+                let mut acc = LLVMBuildShuffleVector(
+                    builder.get(),
+                    chunk_results[0],
+                    helper_poison,
+                    init_mask,
+                    c"exp2.cat".as_ptr(),
+                );
+                for (chunk_idx, &chunk_res) in chunk_results.iter().enumerate().skip(1) {
+                    let start = (chunk_idx as u32) * variant_lanes;
+                    let end = (start + variant_lanes).min(lanes);
+                    let mut widen_idx = (0..lanes)
+                        .map(|j| {
+                            let src = if j >= start && j < end { j - start } else { 0 };
+                            LLVMConstInt(i32_ty, u64::from(src), 0)
+                        })
+                        .collect::<Vec<_>>();
+                    let widen_mask = LLVMConstVector(widen_idx.as_mut_ptr(), lanes);
+                    let widened = LLVMBuildShuffleVector(
+                        builder.get(),
+                        chunk_res,
+                        helper_poison,
+                        widen_mask,
+                        c"exp2.widen".as_ptr(),
+                    );
+                    let mut merge_idx = (0..lanes)
+                        .map(|j| {
+                            let src = if j >= start && j < end { lanes + j } else { j };
+                            LLVMConstInt(i32_ty, u64::from(src), 0)
+                        })
+                        .collect::<Vec<_>>();
+                    let merge_mask = LLVMConstVector(merge_idx.as_mut_ptr(), lanes);
+                    acc = LLVMBuildShuffleVector(
+                        builder.get(),
+                        acc,
+                        widened,
+                        merge_mask,
+                        c"exp2.cat".as_ptr(),
+                    );
+                }
+                acc
+            }
+        };
+
+        LLVMReplaceAllUsesWith(call, result);
+        LLVMInstructionEraseFromParent(call);
     }
 }
 
