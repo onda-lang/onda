@@ -5,11 +5,15 @@
 #include <cstring>
 
 extern "C" void onda_initialize_codegen_targets() {
+#ifdef ONDA_LLVM_INIT_ALL_TARGETS
   LLVMInitializeAllTargetInfos();
   LLVMInitializeAllTargets();
   LLVMInitializeAllTargetMCs();
   LLVMInitializeAllAsmPrinters();
   LLVMInitializeAllAsmParsers();
+#else
+#include "onda_target_init.inc"
+#endif
 }
 
 // LLVM's C API only returns feature overrides. ISA selection also needs the

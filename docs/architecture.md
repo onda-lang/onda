@@ -385,7 +385,10 @@ scheduling, and reusable proofs in one place while allowing target-specific code
     `settled_loop` skips MIR-tagged `onda.settled_fallback` branches and covers post-inlining/SROA
     state promotion and fast-math error-decay snapping.
   - `jit_utils.rs`, `llvm_helpers.rs` — target-machine, pass-pipeline, ORC, and LLVM initialization
-    support shared by MIR JIT and AOT emission.
+    support shared by MIR JIT and AOT emission. `build/llvm_link.rs`, `build.rs`, and
+    `native/target.cpp` share a single supported AOT target list (`X86`, `AArch64`, `ARM`,
+    `WebAssembly`, plus the native host target) intersected with `llvm-config --targets-built` so
+    static LLVM builds link and initialize the exact same target set.
 
 ### `onda_compiler_web` (`crates/onda_compiler_web/src`)
 - `lib.rs` — browser-safe source-to-MIR front half. The Wasm exports compile one source or a virtual

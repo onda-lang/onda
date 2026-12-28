@@ -6,6 +6,21 @@ These are low-level codegen presets only. They do not describe sysroots, SDKs, l
 Every target emits a relocatable object plus the generic Onda processor descriptor documented in
 [`docs/processor-abi.md`](../docs/processor-abi.md); the consuming application owns final linking.
 
+## Supported LLVM AOT targets
+
+Native LLVM builds link and initialize the host native target plus the intersection of the linked
+LLVM installation's built targets (`llvm-config --targets-built`) with Onda's supported AOT target
+families:
+
+- `X86` (x86 / x86-64)
+- `AArch64` (64-bit ARM)
+- `ARM` (32-bit ARM, when present in the linked LLVM installation)
+- `WebAssembly` (`wasm32` / `wasm64`)
+
+Official `llvm-bootstrap` builds ship `X86`, `AArch64`, and `WebAssembly`. Additional LLVM target
+families can be enabled in the future by extending `SUPPORTED_AOT_TARGETS` in
+`crates/onda_codegen_llvm/build/llvm_link.rs` alongside a matching LLVM installation.
+
 Examples:
 
 ```powershell
