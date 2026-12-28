@@ -297,6 +297,36 @@ block:
             max_abs_diff(&ref_out, &fm_out)
         );
     }
+
+    // Explicitly verify AVX-512 with 512-bit SLP (e.g. `znver4`, `sapphirerapids`,
+    // `x86-64-v4` without `prefer-256-bit`) where LLVM's SLP vectorizer packs
+    // TDF2 state updates into `<16 x float>` ops before `break_serial_cascade_slp`.
+    for (cpu, features) in [
+        ("znver4", ""),
+        ("sapphirerapids", ""),
+        ("x86-64-v4", "-prefer-256-bit"),
+    ] {
+        for (name, src) in [("df2", df2_source), ("tdf2", tdf2_source)] {
+            let (_, mir) = source_program(src, 256);
+            let avx512_strict = MirTargetOptions {
+                math: crate::FloatMathPolicy::default(),
+                fast_math: false,
+                target: crate::TargetConfig {
+                    triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+                    cpu: crate::TargetCpu::Explicit(cpu.to_owned()),
+                    features: (!features.is_empty()).then(|| features.to_owned()),
+                    opt_level: TargetOptLevel::O3,
+                    ..crate::TargetConfig::default()
+                },
+            };
+            let avx512_ir = lower_mir_to_target_llvm_ir(&mir, &avx512_strict)
+                .expect("avx512 strict cascade IR");
+            assert!(
+                avx512_ir.contains("wf."),
+                "{name} strict on {cpu} ({features}) should break 16-wide SLP and wavefront-vectorize:\n{avx512_ir}"
+            );
+        }
+    }
 }
 
 #[test]

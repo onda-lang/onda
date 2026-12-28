@@ -129,7 +129,7 @@ unsafe fn is_fp_vec_of(ty: LLVMTypeRef, elem_ty: LLVMTypeRef) -> Option<u32> {
     if LLVMGetTypeKind(ty) == LLVMTypeKind::LLVMVectorTypeKind && LLVMGetElementType(ty) == elem_ty
     {
         let width = LLVMGetVectorSize(ty);
-        if (2..=8).contains(&width) {
+        if (2..=16).contains(&width) {
             return Some(width);
         }
     }
@@ -150,7 +150,8 @@ unsafe fn is_scalarizable_vec_op(inst: LLVMValueRef, elem_ty: LLVMTypeRef) -> bo
         LLVMOpcode::LLVMShuffleVector => {
             let ty0 = LLVMTypeOf(LLVMGetOperand(inst, 0));
             let ty1 = LLVMTypeOf(LLVMGetOperand(inst, 1));
-            is_fp_vec_of(ty0, elem_ty).is_some()
+            LLVMGetTypeKind(ty0) == LLVMTypeKind::LLVMVectorTypeKind
+                && LLVMGetElementType(ty0) == elem_ty
                 && ty0 == ty1
                 && LLVMGetNumMaskElements(inst) == width
         }
@@ -228,7 +229,7 @@ unsafe fn break_serial_cascade_slp(
             continue;
         }
         let width = LLVMGetVectorSize(vty);
-        if !(2..=8).contains(&width) || !is_scalar_fp_ty(LLVMGetElementType(vty)) {
+        if !(2..=16).contains(&width) || !is_scalar_fp_ty(LLVMGetElementType(vty)) {
             continue;
         }
         let Some(back) = phi_incoming_for(vphi, bb) else {
@@ -241,8 +242,8 @@ unsafe fn break_serial_cascade_slp(
         // through same-element FP vector ops in `bb` so SLP-packed state PHIs
         // that only feed scalar code via derived vectors (e.g. DF2T `s2` ->
         // vector `fadd` -> `extractelement` -> scalar `s1` PHI) are detected.
-        let mut vec_masks: HashMap<LLVMValueRef, Vec<u8>> = HashMap::new();
-        let init_masks: Vec<u8> = (0..w).map(|j| 1u8 << j).collect();
+        let mut vec_masks: HashMap<LLVMValueRef, Vec<u16>> = HashMap::new();
+        let init_masks: Vec<u16> = (0..w).map(|j| 1u16 << j).collect();
         vec_masks.insert(vphi, init_masks);
         let mut vq: VecDeque<LLVMValueRef> = VecDeque::new();
         vq.push_back(vphi);
@@ -257,7 +258,7 @@ unsafe fn break_serial_cascade_slp(
                     if uop != LLVMOpcode::LLVMPHI {
                         if let Some(uw_u32) = is_fp_vec_of(LLVMTypeOf(ui), elem_ty) {
                             let uw = uw_u32 as usize;
-                            let mut delta = vec![0u8; uw];
+                            let mut delta = vec![0u16; uw];
                             match uop {
                                 LLVMOpcode::LLVMFAdd
                                 | LLVMOpcode::LLVMFSub
@@ -297,7 +298,7 @@ unsafe fn break_serial_cascade_slp(
                                 _ => {}
                             }
                             if delta.iter().any(|&b| b != 0) {
-                                let entry = vec_masks.entry(ui).or_insert_with(|| vec![0u8; uw]);
+                                let entry = vec_masks.entry(ui).or_insert_with(|| vec![0u16; uw]);
                                 let mut grew = false;
                                 for (dst, src) in entry.iter_mut().zip(delta.iter()) {
                                     let merged = *dst | *src;
@@ -334,7 +335,7 @@ unsafe fn break_serial_cascade_slp(
                     if let Some(lane) = const_lane_index(LLVMGetOperand(ui, 1), vw) {
                         let bm = masks[lane];
                         for j in 0..w {
-                            if (bm & (1u8 << j)) != 0 && reach[j].insert(ui) {
+                            if (bm & (1u16 << j)) != 0 && reach[j].insert(ui) {
                                 sq[j].push_back(ui);
                             }
                         }
@@ -494,15 +495,22 @@ unsafe fn break_serial_cascade_slp(
                 };
                 for oi in 0..lim {
                     let opnd = LLVMGetOperand(v, oi);
-                    if is_fp_vec_of(LLVMTypeOf(opnd), elem_ty).is_some() {
-                        let oi_inst = LLVMIsAInstruction(opnd);
-                        if !oi_inst.is_null()
-                            && LLVMGetInstructionParent(oi_inst) == bb
-                            && closure.insert(oi_inst)
+                    let oi_inst = LLVMIsAInstruction(opnd);
+                    if !oi_inst.is_null() && LLVMGetInstructionParent(oi_inst) == bb {
+                        if is_fp_vec_of(LLVMTypeOf(opnd), elem_ty).is_some() {
+                            if closure.insert(oi_inst) {
+                                q.push_back(oi_inst);
+                            }
+                        } else if LLVMGetTypeKind(LLVMTypeOf(opnd))
+                            == LLVMTypeKind::LLVMVectorTypeKind
                         {
-                            q.push_back(oi_inst);
+                            valid = false;
+                            break;
                         }
                     }
+                }
+                if !valid {
+                    break;
                 }
             }
             // Forward users of `v` inside `bb`: either `extractelement` (const lane)
