@@ -775,3 +775,52 @@ fn native_vector_math_objects_link_without_the_compiler_runtime() {
         }
     }
 }
+
+#[test]
+fn power_of_two_resolves_vector_exp2_on_aarch64_targets() {
+    use onda_codegen_llvm::{
+        lower_optimized_mir_to_object_artifact, lower_optimized_mir_to_target_llvm_ir,
+        MirTargetOptions, TargetConfig, TargetCpu,
+    };
+    for precision in ["f32", "f64"] {
+        for base in ["2.0", "4.0", "0.5"] {
+            let mir = compile(&format!(
+                "ins:\n  in1: {precision}\nouts:\n  out1: {precision}\nsample:\n  out1 = pow({base}, in1)\n"
+            ));
+            for cpu in ["generic", "apple-m1", "apple-m2", "apple-m3", "apple-m4"] {
+                for fast_math in [false, true] {
+                    let options = MirTargetOptions {
+                        fast_math,
+                        math: FloatMathPolicy::default(),
+                        target: TargetConfig {
+                            cpu: TargetCpu::Explicit(cpu.to_owned()),
+                            ..TargetConfig::for_triple("aarch64-apple-darwin")
+                        },
+                    };
+                    let ir = lower_optimized_mir_to_target_llvm_ir(&mir, &options).unwrap();
+                    if !fast_math {
+                        assert!(
+                            ir.lines()
+                                .any(|line| is_vector_call(line) && line.contains("@Sleef_exp2")),
+                            "{precision}/{base}/{cpu}: no vector exp2"
+                        );
+                    }
+                    let unresolved = ir
+                        .lines()
+                        .filter(|line| line.contains("call ") && line.contains("@llvm.exp2.v"))
+                        .collect::<Vec<_>>();
+                    assert!(
+                        unresolved.is_empty(),
+                        "{precision}/{base}/{cpu}/fast={fast_math}: unresolved vector exp2:\n{}",
+                        unresolved.join("\n")
+                    );
+                    if cpu == "apple-m1" {
+                        let artifact =
+                            lower_optimized_mir_to_object_artifact(&mir, &options).unwrap();
+                        assert!(!artifact.object_bytes.is_empty());
+                    }
+                }
+            }
+        }
+    }
+}

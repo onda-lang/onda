@@ -394,7 +394,7 @@ unsafe fn break_serial_cascade_slp(
             let op = LLVMGetInstructionOpcode(inst);
             if op == LLVMOpcode::LLVMInsertElement {
                 let iw = LLVMGetVectorSize(LLVMTypeOf(inst)) as usize;
-                let lanes = trace_vec_lanes(inst, bb, iw, 16);
+                let lanes = trace_vec_lanes(inst, bb, iw, 24);
                 let mut pairs = 0usize;
                 for (k, lane_val) in lanes.iter().enumerate() {
                     if let Some(lv) = lane_val {
