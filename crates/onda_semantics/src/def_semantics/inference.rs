@@ -84,7 +84,9 @@ pub(crate) fn infer_def_param_kinds(
     struct_array_roots: &HashMap<String, String>,
     proc_array_roots: &HashMap<String, InferredProcArrayParam>,
     array_bindings: &HashMap<String, InferredArrayParam>,
+    const_array_bindings: &HashMap<String, InferredArrayParam>,
     buffer_bindings: &HashMap<String, InferredBufferBinding>,
+    runtime_def_names: &HashSet<String>,
     fn_signatures: &HashMap<String, FnSignature>,
     method_self_struct: &HashMap<String, String>,
     struct_defs: &HashMap<String, Vec<TypedStructField>>,
@@ -368,22 +370,52 @@ pub(crate) fn infer_def_param_kinds(
                 }
             }
 
-            let mut merged_struct_array_roots = struct_array_roots.clone();
-            let mut merged_proc_array_roots = proc_array_roots.clone();
+            let is_runtime_def = runtime_def_names.contains(&def.name);
+            let mut merged_struct_instances = if is_runtime_def {
+                struct_instances.clone()
+            } else {
+                HashMap::new()
+            };
+            let mut merged_struct_array_roots = if is_runtime_def {
+                struct_array_roots.clone()
+            } else {
+                HashMap::new()
+            };
+            let mut merged_proc_array_roots = if is_runtime_def {
+                proc_array_roots.clone()
+            } else {
+                HashMap::new()
+            };
+            let mut merged_array_bindings = if is_runtime_def {
+                array_bindings.clone()
+            } else {
+                const_array_bindings.clone()
+            };
+            let mut merged_buffer_bindings = if is_runtime_def {
+                buffer_bindings.clone()
+            } else {
+                HashMap::new()
+            };
             for param in &def.params {
+                crate::shadow_rooted_entries(&mut merged_struct_instances, &param.name);
                 crate::shadow_rooted_entries(&mut merged_struct_array_roots, &param.name);
                 crate::shadow_rooted_entries(&mut merged_proc_array_roots, &param.name);
+                crate::shadow_rooted_entries(&mut merged_array_bindings, &param.name);
+                crate::shadow_rooted_entries(&mut merged_buffer_bindings, &param.name);
             }
+            merged_struct_instances.extend(local_struct_instances);
             merged_struct_array_roots.extend(local_struct_array_roots);
             merged_proc_array_roots.extend(local_proc_array_roots);
+            merged_array_bindings.extend(local_array_bindings);
+            merged_buffer_bindings.extend(local_buffer_bindings);
             for stmt in &def.body {
                 infer_stmt_calls(
                     stmt,
-                    &local_struct_instances,
+                    &merged_struct_instances,
                     &merged_struct_array_roots,
                     &merged_proc_array_roots,
-                    &mut local_array_bindings,
-                    &mut local_buffer_bindings,
+                    &mut merged_array_bindings,
+                    &mut merged_buffer_bindings,
                     fn_signatures,
                     &mut kinds,
                     errors,
