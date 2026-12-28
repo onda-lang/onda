@@ -1652,7 +1652,6 @@ unsafe fn restore_direct_process_tail_calls(
     while !bb.is_null() {
         let mut inst = LLVMGetFirstInstruction(bb);
         while !inst.is_null() {
-            let next = LLVMGetNextInstruction(inst);
             if LLVMGetInstructionOpcode(inst) == llvm_sys::LLVMOpcode::LLVMCall
                 && LLVMGetCalledValue(inst) == helper
                 && LLVMGetNumArgOperands(inst) == n_params
@@ -1668,6 +1667,7 @@ unsafe fn restore_direct_process_tail_calls(
                 // constant-folded `ret i32 0`), split `ret i32 %status` back
                 // into this block so LLVM lowers the call as a sibling jump.
                 let term = LLVMGetBasicBlockTerminator(bb);
+                let next = LLVMGetNextInstruction(inst);
                 if next == term
                     && !term.is_null()
                     && LLVMGetInstructionOpcode(term) == llvm_sys::LLVMOpcode::LLVMBr
@@ -1694,6 +1694,7 @@ unsafe fn restore_direct_process_tail_calls(
                         if !block_has_predecessors(proc_fn, merge_bb) {
                             super::llvm_ir_utils::erase_basic_block_safely(merge_bb);
                         }
+                        break;
                     } else if !merge_first.is_null()
                         && LLVMGetInstructionOpcode(merge_first) == llvm_sys::LLVMOpcode::LLVMPHI
                         && LLVMGetNextInstruction(merge_first) == merge_term
@@ -1751,11 +1752,12 @@ unsafe fn restore_direct_process_tail_calls(
                                 LLVMInstructionEraseFromParent(merge_first);
                                 LLVMDisposeBuilder(b);
                             }
+                            break;
                         }
                     }
                 }
             }
-            inst = next;
+            inst = LLVMGetNextInstruction(inst);
         }
         bb = LLVMGetNextBasicBlock(bb);
     }
@@ -2739,6 +2741,106 @@ mod tests {
             assert_eq!(
                 b2_loads, 1,
                 "readonly %params load may still sink into body"
+            );
+
+            LLVMDisposeModule(module);
+            LLVMContextDispose(ctx);
+        }
+    }
+
+    #[test]
+    fn restore_direct_process_tail_calls_splits_common_ret_without_uaf() {
+        unsafe {
+            let ctx = LLVMContextCreate();
+            let module = LLVMModuleCreateWithNameInContext(c"tail_call_split_test".as_ptr(), ctx);
+            let i32_ty = LLVMInt32TypeInContext(ctx);
+            let mut param_tys = [i32_ty];
+            let fn_ty = LLVMFunctionType(i32_ty, param_tys.as_mut_ptr(), 1, 0);
+
+            // Case 1: constant-folded `common.ret` (`br label %common.ret` -> `ret i32 0`)
+            let helper1 = LLVMAddFunction(module, c"onda_process.full".as_ptr(), fn_ty);
+            let h1_bb = LLVMAppendBasicBlockInContext(ctx, helper1, c"entry".as_ptr());
+            let b = LLVMCreateBuilderInContext(ctx);
+            LLVMPositionBuilderAtEnd(b, h1_bb);
+            LLVMBuildRet(b, LLVMConstInt(i32_ty, 0, 0));
+
+            let proc1 = LLVMAddFunction(module, c"onda_process".as_ptr(), fn_ty);
+            let p1_entry = LLVMAppendBasicBlockInContext(ctx, proc1, c"entry".as_ptr());
+            let p1_arm = LLVMAppendBasicBlockInContext(ctx, proc1, c"arm".as_ptr());
+            let p1_merge = LLVMAppendBasicBlockInContext(ctx, proc1, c"common.ret".as_ptr());
+
+            LLVMPositionBuilderAtEnd(b, p1_entry);
+            let is_zero = LLVMBuildICmp(
+                b,
+                llvm_sys::LLVMIntPredicate::LLVMIntEQ,
+                LLVMGetParam(proc1, 0),
+                LLVMConstInt(i32_ty, 0, 0),
+                c"is_zero".as_ptr(),
+            );
+            LLVMBuildCondBr(b, is_zero, p1_arm, p1_merge);
+
+            LLVMPositionBuilderAtEnd(b, p1_arm);
+            let mut args1 = [LLVMGetPoison(i32_ty)];
+            LLVMBuildCall2(b, fn_ty, helper1, args1.as_mut_ptr(), 1, c"call1".as_ptr());
+            LLVMBuildBr(b, p1_merge);
+
+            LLVMPositionBuilderAtEnd(b, p1_merge);
+            LLVMBuildRet(b, LLVMConstInt(i32_ty, 0, 0));
+
+            let calls1 = restore_direct_process_tail_calls(module, proc1, helper1);
+            assert_eq!(calls1.len(), 1);
+            assert_eq!(
+                LLVMVerifyFunction(proc1, LLVMVerifierFailureAction::LLVMReturnStatusAction),
+                0
+            );
+            assert_eq!(
+                LLVMGetInstructionOpcode(LLVMGetBasicBlockTerminator(p1_arm)),
+                llvm_sys::LLVMOpcode::LLVMRet
+            );
+
+            // Case 2: phi-merged `common.ret` (`phi i32 [ %call2, %arm ], [ 1, %entry ]` -> `ret`)
+            let helper2 = LLVMAddFunction(module, c"onda_process.segmented".as_ptr(), fn_ty);
+            let h2_bb = LLVMAppendBasicBlockInContext(ctx, helper2, c"entry".as_ptr());
+            LLVMPositionBuilderAtEnd(b, h2_bb);
+            LLVMBuildRet(b, LLVMGetParam(helper2, 0));
+
+            let proc2 = LLVMAddFunction(module, c"onda_process_phi".as_ptr(), fn_ty);
+            let p2_entry = LLVMAppendBasicBlockInContext(ctx, proc2, c"entry".as_ptr());
+            let p2_arm = LLVMAppendBasicBlockInContext(ctx, proc2, c"arm".as_ptr());
+            let p2_merge = LLVMAppendBasicBlockInContext(ctx, proc2, c"common.ret".as_ptr());
+
+            LLVMPositionBuilderAtEnd(b, p2_entry);
+            let is_zero2 = LLVMBuildICmp(
+                b,
+                llvm_sys::LLVMIntPredicate::LLVMIntEQ,
+                LLVMGetParam(proc2, 0),
+                LLVMConstInt(i32_ty, 0, 0),
+                c"is_zero".as_ptr(),
+            );
+            LLVMBuildCondBr(b, is_zero2, p2_arm, p2_merge);
+
+            LLVMPositionBuilderAtEnd(b, p2_arm);
+            let mut args2 = [LLVMGetPoison(i32_ty)];
+            let call2 = LLVMBuildCall2(b, fn_ty, helper2, args2.as_mut_ptr(), 1, c"call2".as_ptr());
+            LLVMBuildBr(b, p2_merge);
+
+            LLVMPositionBuilderAtEnd(b, p2_merge);
+            let phi = LLVMBuildPhi(b, i32_ty, c"ret.phi".as_ptr());
+            let mut phi_vals = [call2, LLVMConstInt(i32_ty, 1, 0)];
+            let mut phi_bbs = [p2_arm, p2_entry];
+            LLVMAddIncoming(phi, phi_vals.as_mut_ptr(), phi_bbs.as_mut_ptr(), 2);
+            LLVMBuildRet(b, phi);
+            LLVMDisposeBuilder(b);
+
+            let calls2 = restore_direct_process_tail_calls(module, proc2, helper2);
+            assert_eq!(calls2.len(), 1);
+            assert_eq!(
+                LLVMVerifyFunction(proc2, LLVMVerifierFailureAction::LLVMReturnStatusAction),
+                0
+            );
+            assert_eq!(
+                LLVMGetInstructionOpcode(LLVMGetBasicBlockTerminator(p2_arm)),
+                llvm_sys::LLVMOpcode::LLVMRet
             );
 
             LLVMDisposeModule(module);
