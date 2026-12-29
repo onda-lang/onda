@@ -11,6 +11,7 @@
 //!
 //! Uses only the portable LLVM-C API (`llvm_sys`).
 use std::collections::{HashMap, HashSet};
+use std::ffi::c_char;
 
 use llvm_sys::core::*;
 use llvm_sys::prelude::*;
@@ -643,7 +644,7 @@ pub(super) unsafe fn eliminate_fast_affine_phasors(
             let neg_pd = LLVMBuildFNeg(pb, pd, c"ph.nper".as_ptr());
             (pd, inv_pd, neg_pd)
         });
-        let emit_fma = |a: LLVMValueRef, b: LLVMValueRef, c: LLVMValueRef, name: *const i8| {
+        let emit_fma = |a: LLVMValueRef, b: LLVMValueRef, c: LLVMValueRef, name: *const c_char| {
             if let Some(fma_fn) = fma_f64 {
                 let mut fma_args = [a, b, c];
                 LLVMBuildCall2(lb, fma_ty, fma_fn, fma_args.as_mut_ptr(), 3, name)
