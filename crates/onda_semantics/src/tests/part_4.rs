@@ -1608,6 +1608,85 @@ sample:
     }
 
     #[test]
+    fn processor_event_called_through_struct_method_lowers_to_mir() {
+        let source = r#"
+outs<f32> 2
+proc Voice:
+  outs<f32> 2
+  init:
+    phase = f64(0.0)
+    gate = f32(0.0)
+  event note_on(key: i32, velocity: f32):
+    phase = f64(key)
+    gate = velocity
+  sample:
+    value = f32(phase) * gate
+    out1 = value
+    out2 = value
+struct Router:
+  calls: i32 = 0
+  def tick(self, voice: Voice):
+    voice.note_on(i32(69), f32(1.0))
+    self.calls = self.calls + 1
+init:
+  router = Router()
+  voice = Voice()
+sample:
+  if router.calls == 0:
+    router.tick(voice)
+  left, right = voice()
+  out1 = left
+  out2 = right
+"#;
+        let program = parse_program(source).expect("struct method proc event source should parse");
+        let typed = analyze(program).expect("struct method calling proc event should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("struct method calling proc event should lower to MIR");
+    }
+
+    #[test]
+    fn processor_event_called_through_free_and_indexed_helpers_lowers_to_mir() {
+        let source = r#"
+outs<f32> 2
+proc Voice:
+  outs<f32> 2
+  init:
+    phase = f64(0.0)
+    gate = f32(0.0)
+  event note_on(key: i32, velocity: f32):
+    phase = f64(key)
+    gate = velocity
+  sample:
+    value = f32(phase) * gate
+    out1 = value
+    out2 = value
+
+def trigger_aliased(voice: Voice):
+  v = voice
+  v.note_on(i32(60), f32(0.5))
+
+def trigger_indexed(voices: Voice[], index: i32):
+  voices[index].note_on(i32(64), f32(0.75))
+
+init:
+  solo = Voice()
+  voices: Voice[2]
+  trigger_aliased(solo)
+  trigger_indexed(voices, 1)
+
+sample:
+  a, b = solo()
+  c, d = voices[1]()
+  out1 = a + c
+  out2 = b + d
+"#;
+        let program = parse_program(source).expect("helper proc event source should parse");
+        let typed = analyze(program).expect("helpers calling proc events should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("helpers calling proc events should lower to MIR");
+    }
+
+    #[test]
     fn delegates_reject_init_reachability_through_runtime_defs() {
         assert_analyze_error_contains(
             r#"

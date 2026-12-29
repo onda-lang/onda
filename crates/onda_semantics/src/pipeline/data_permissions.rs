@@ -4,6 +4,9 @@ use crate::def_semantics::call_types::{
     statement_list_flow, update_call_type_env_after_assign, CallArrayElemType, CallTypeContext,
     CallTypeEnv, StatementFlow,
 };
+use crate::internal_names::{PROC_INDEX_BASE_ARG, PROC_INDEX_EXPR_ARG};
+use crate::proc_state_rewrite::{PROC_EVENT_FN_PREFIX, PROC_STEP_FN_SUFFIX};
+use crate::processor_lowering::proc_local_bind_hidden_def_name;
 
 type Origins = HashSet<String>;
 
@@ -21,6 +24,7 @@ struct PermissionAnalysis<'a> {
     receiver_fields: &'a HashMap<String, Origins>,
     types: CallTypeContext<'a>,
     writes: Origins,
+    observed_callees: HashSet<String>,
 }
 
 fn is_reference(ty: Option<&FnParamType>) -> bool {
@@ -117,22 +121,99 @@ impl PermissionAnalysis<'_> {
         env.storage_origins(name, self.receiver_fields)
     }
 
-    fn indexed_call_targets_processor(&self, args: &[CallArg], env: &ReferenceEnv) -> bool {
-        let Some(base) = crate::proc_call_rewrite::proc_index_base_name(args) else {
-            return false;
-        };
+    fn resolve_proc_array_element_type(&self, base: &str, env: &ReferenceEnv) -> Option<String> {
         if let Some(array) = infer_array_arg_type(&Expr::var(base), &env.types, self.types) {
-            return matches!(
-                array.elem,
-                CallArrayElemType::Nominal(ref name) if self.proc_types.contains(name)
-            );
+            if let CallArrayElemType::Nominal(name) = array.elem {
+                if self.proc_types.contains(&name) {
+                    return Some(name);
+                }
+            }
         }
-        let Some((root, field)) = split_root_field_path(base) else {
-            return false;
+        let (root, field) = split_root_field_path(base)?;
+        let owner = env.types.struct_instances.get(root)?;
+        if !is_flattened_proc_array_field(owner, field, self.types.struct_defs) {
+            return None;
+        }
+        env.types
+            .processor_views
+            .borrow()
+            .declaration(owner, field)
+            .map(|decl| decl.proc_name.clone())
+    }
+
+    fn resolve_proc_member_call(
+        &self,
+        name: &str,
+        args: &[CallArg],
+        env: &ReferenceEnv,
+    ) -> Option<(String, String, Vec<CallArg>)> {
+        let (base_raw, member) = split_dot_path(name)?;
+        let (receiver_base, proc_name, user_args) = if base_raw == PROC_INDEX_CALL_SENTINEL
+            || base_raw.strip_prefix(PROC_FIELD_SENTINEL_PREFIX) == Some(PROC_INDEX_CALL_SENTINEL)
+        {
+            let array_base = crate::proc_call_rewrite::proc_index_base_name(args)?;
+            let proc_name = self.resolve_proc_array_element_type(array_base, env)?;
+            let user_args = args
+                .iter()
+                .filter(|arg| {
+                    !matches!(
+                        arg.name.as_deref(),
+                        Some(PROC_INDEX_BASE_ARG | PROC_INDEX_EXPR_ARG)
+                    )
+                })
+                .cloned()
+                .collect();
+            (array_base.to_owned(), proc_name, user_args)
+        } else {
+            let proc_name = infer_struct_symbol_type(base_raw, &env.types, self.types)
+                .filter(|owner| self.proc_types.contains(owner))?;
+            (base_raw.to_owned(), proc_name, args.to_vec())
         };
-        env.types.struct_instances.get(root).is_some_and(|owner| {
-            is_flattened_proc_array_field(owner, field, self.types.struct_defs)
-        })
+        let event_callee = format!("{proc_name}{PROC_EVENT_FN_PREFIX}{member}");
+        if self.signatures.get(&event_callee).is_some() {
+            return Some((event_callee, receiver_base, user_args));
+        }
+        let local_callee = proc_local_bind_hidden_def_name(&proc_name, member);
+        if self.signatures.get(&local_callee).is_some() {
+            return Some((local_callee, receiver_base, user_args));
+        }
+        None
+    }
+
+    fn record_callee_writes(
+        &mut self,
+        callee: &str,
+        signature: &FnSignature,
+        args: &[CallArg],
+        loc: SourceLoc,
+        env: &ReferenceEnv,
+    ) {
+        self.observed_callees.insert(callee.to_owned());
+        let mut ignored = Vec::new();
+        let resolved = resolve_call_args_at(
+            args,
+            &signature.params,
+            &signature.defaults,
+            signature.params.first().map(String::as_str) == Some("self"),
+            false,
+            "permission inference",
+            loc,
+            &mut ignored,
+        );
+        let callee_readonly = self
+            .readonly
+            .get(callee)
+            .unwrap_or(&signature.readonly_data_params);
+        for (index, arg) in resolved.into_iter().enumerate() {
+            let Some(arg) = arg else {
+                continue;
+            };
+            if is_reference(signature.param_types.get(index).and_then(Option::as_ref))
+                && !callee_readonly.contains(&signature.params[index])
+            {
+                self.writes.extend(self.reference_origins(arg, env));
+            }
+        }
     }
 
     fn reference_origins(&self, expr: &Expr, env: &ReferenceEnv) -> Origins {
@@ -158,10 +239,12 @@ impl PermissionAnalysis<'_> {
                 {
                     self.writes.extend(self.storage_origins(name, env));
                 }
-                if name == PROC_INDEX_CALL_SENTINEL
+                if (name == PROC_INDEX_CALL_SENTINEL
                     || name.strip_prefix(PROC_FIELD_SENTINEL_PREFIX)
-                        == Some(PROC_INDEX_CALL_SENTINEL)
-                        && self.indexed_call_targets_processor(args, env)
+                        == Some(PROC_INDEX_CALL_SENTINEL))
+                    && crate::proc_call_rewrite::proc_index_base_name(args).is_some_and(|base| {
+                        self.resolve_proc_array_element_type(base, env).is_some()
+                    })
                 {
                     // Indexed proc execution also updates hidden block-activity storage.
                     if let Some(base) = crate::proc_call_rewrite::proc_index_base_name(args) {
@@ -172,30 +255,18 @@ impl PermissionAnalysis<'_> {
                         self.writes.extend(self.reference_origins(&arg.expr, env));
                     }
                 } else if let Some(signature) = self.signatures.get(name) {
-                    let mut ignored = Vec::new();
-                    let resolved = resolve_call_args_at(
-                        args,
-                        &signature.params,
-                        &signature.defaults,
-                        signature.params.first().map(String::as_str) == Some("self"),
-                        false,
-                        "permission inference",
-                        expr.loc(),
-                        &mut ignored,
-                    );
-                    for (index, arg) in resolved.into_iter().enumerate() {
-                        let Some(arg) = arg else {
-                            continue;
-                        };
-                        if is_reference(signature.param_types.get(index).and_then(Option::as_ref))
-                            && !self
-                                .readonly
-                                .get(name)
-                                .unwrap_or(&signature.readonly_data_params)
-                                .contains(&signature.params[index])
-                        {
-                            self.writes.extend(self.reference_origins(arg, env));
-                        }
+                    self.record_callee_writes(name, signature, args, expr.loc(), env);
+                } else if let Some((callee, receiver_base, user_args)) =
+                    self.resolve_proc_member_call(name, args, env)
+                {
+                    if let Some(signature) = self.signatures.get(&callee) {
+                        let mut call_args = Vec::with_capacity(1 + user_args.len());
+                        call_args.push(CallArg {
+                            name: None,
+                            expr: Expr::var(receiver_base),
+                        });
+                        call_args.extend(user_args);
+                        self.record_callee_writes(&callee, signature, &call_args, expr.loc(), env);
                     }
                 }
             }
@@ -356,6 +427,7 @@ pub(super) fn const_readonly_data_params(
             struct_defs: &HashMap::new(),
         },
         writes: Origins::new(),
+        observed_callees: HashSet::new(),
     };
     analysis.statements(&def.body, &mut env);
     candidates.difference(&analysis.writes).cloned().collect()
@@ -403,8 +475,12 @@ pub(super) fn update_readonly_data_param_signatures(
     let proc_types = signatures
         .keys()
         .filter_map(|name| {
-            name.split_once(PROC_CALL_OUT_FN_PREFIX)
-                .map(|(owner, _)| owner.to_owned())
+            name.strip_suffix(PROC_STEP_FN_SUFFIX)
+                .or_else(|| {
+                    name.split_once(PROC_CALL_OUT_FN_PREFIX)
+                        .map(|(owner, _)| owner)
+                })
+                .map(str::to_owned)
         })
         .collect::<HashSet<_>>();
     let receiver_fields = structs
@@ -419,15 +495,7 @@ pub(super) fn update_readonly_data_param_signatures(
         })
         .collect::<HashMap<_, _>>();
     let mut readonly = candidates.clone();
-    let def_names = candidates.keys().cloned().collect();
-    let mut callers = HashMap::<String, Vec<usize>>::new();
-    for (index, def) in defs.iter().enumerate() {
-        let mut callees = Vec::new();
-        seed_called_typed_defs_from_stmts(&def.body, &def_names, &mut callees, &mut HashSet::new());
-        for callee in callees {
-            callers.entry(callee).or_default().push(index);
-        }
-    }
+    let mut callers = HashMap::<String, HashSet<usize>>::new();
     // A callee losing a readonly parameter can only affect its callers.
     // Recursion has not been rejected yet, so retain a monotone worklist.
     let mut pending = (0..defs.len()).collect::<std::collections::VecDeque<_>>();
@@ -445,6 +513,7 @@ pub(super) fn update_readonly_data_param_signatures(
             receiver_fields: &receiver_fields,
             types: context,
             writes: Origins::new(),
+            observed_callees: HashSet::new(),
         };
         if lexical_seed
             .processor_views
@@ -455,6 +524,9 @@ pub(super) fn update_readonly_data_param_signatures(
             analysis.writes.insert("self".to_owned());
         }
         analysis.statements(&def.body, &mut env);
+        for callee in analysis.observed_callees {
+            callers.entry(callee).or_default().insert(index);
+        }
         let inferred = candidates[&def.name]
             .difference(&analysis.writes)
             .cloned()
@@ -496,6 +568,7 @@ pub(super) fn update_readonly_data_param_signatures(
             receiver_fields: &receiver_fields,
             types: context,
             writes: Origins::new(),
+            observed_callees: HashSet::new(),
         };
         analysis.statements(&event.body, &mut env);
         for param in &event.params {
