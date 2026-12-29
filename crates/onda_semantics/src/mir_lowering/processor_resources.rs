@@ -36,55 +36,41 @@ impl FunctionLowerer<'_> {
         &self,
         owner: &str,
     ) -> Option<(Vec<ProcessorResourceShape>, Vec<Expr>)> {
-        let fields = self.processor_views.owner_resources.get(owner)?;
-        let resources = self
+        let parameters = self
             .processor_views
-            .lexical_resources(&self.function.name)?;
-        let captures_by_index = resources
-            .iter()
-            .filter(|resource| resource.owner_struct == owner)
-            .map(|resource| {
-                self.function
+            .lexical_owner_resources(&self.function.name, owner)?;
+        parameters
+            .into_iter()
+            .map(|parameter| {
+                let index = self
+                    .function
                     .params
                     .iter()
-                    .position(|parameter| *parameter == resource.parameter)
-                    .map(|index| {
-                        (
-                            resource.resource_index,
-                            (
-                                &self.function.params[index],
-                                &self.function.param_kinds[index],
-                            ),
-                        )
-                    })
+                    .position(|candidate| candidate == parameter)?;
+                let (elem_ty, channels, len) = match &self.function.param_kinds[index] {
+                    TypedFnParam::Buffer { elem_ty, channels } => {
+                        (*elem_ty, channels.clone(), None)
+                    }
+                    TypedFnParam::BufferArray {
+                        elem_ty,
+                        channels,
+                        len,
+                    } => (*elem_ty, channels.clone(), Some(*len)),
+                    _ => return None,
+                };
+                Some((
+                    ProcessorResourceShape {
+                        elem_ty,
+                        channels,
+                        len,
+                        mapped: false,
+                        mapped_len: None,
+                        alternatives: None,
+                        binding: None,
+                    },
+                    Expr::var(&self.function.params[index]),
+                ))
             })
-            .collect::<Option<Vec<_>>>()?;
-        let mut captures = vec![None; fields.len()];
-        for (index, (name, kind)) in captures_by_index {
-            let (elem_ty, channels, len) = match kind {
-                TypedFnParam::Buffer { elem_ty, channels } => (*elem_ty, channels.clone(), None),
-                TypedFnParam::BufferArray {
-                    elem_ty,
-                    channels,
-                    len,
-                } => (*elem_ty, channels.clone(), Some(*len)),
-                _ => return None,
-            };
-            *captures.get_mut(index)? = Some((
-                ProcessorResourceShape {
-                    elem_ty,
-                    channels,
-                    len,
-                    mapped: false,
-                    mapped_len: None,
-                    alternatives: None,
-                    binding: None,
-                },
-                Expr::var(name),
-            ));
-        }
-        captures
-            .into_iter()
             .collect::<Option<Vec<_>>>()
             .map(|captures| captures.into_iter().unzip())
     }

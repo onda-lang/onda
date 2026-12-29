@@ -1421,6 +1421,95 @@ sample:
     }
 
     #[test]
+    fn delegate_when_handler_calls_indexed_buffered_player_event() {
+        let source = r#"
+import std/sample
+import std/env
+
+buffers:
+  clip: f32[]
+
+proc Voice:
+  delegate finished()
+  init:
+    envelope = std::env::ADSR<f32>()
+  when envelope.finished():
+    finished()
+  sample:
+    out1 = envelope()
+
+init:
+  voices: Voice[2]
+  players: std::sample::Player<f64, f32>[2] = std::sample::Player<f64, f32>(clip = clip, looping = true)
+
+when voices.finished(index):
+  players[index].stop()
+
+sample:
+  left = f32(0.0)
+  right = f32(0.0)
+  for i in 0..2:
+    level = voices[i]()
+    a, b = players[i]()
+    left += a * level
+    right += b * level
+  out1 = left
+  out2 = right
+"#;
+        let program = parse_program(source).expect("delegate player source should parse");
+        let typed = analyze(program)
+            .expect("when handler calling indexed buffered Player event should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("when handler calling indexed buffered Player event should lower to MIR");
+    }
+
+    #[test]
+    fn delegate_when_handler_preserves_top_level_heterogeneous_buffers_and_scalar_procs() {
+        let source = r#"
+import std/sample
+
+buffers:
+  clip_a: f32[]
+  clip_b: f32[]
+  clip_single: f32[]
+
+proc Trigger:
+  delegate fired()
+  sample:
+    fired()
+    out1 = 0.0
+
+def peek_samples(buf: buffer<f32[]>) -> i32:
+  return buf.samples()
+
+init:
+  triggers: Trigger[2]
+  players: std::sample::Player<f64, f32>[2] = [
+    std::sample::Player<f64, f32>(clip = clip_a, looping = true),
+    std::sample::Player<f64, f32>(clip = clip_b, looping = true)
+  ]
+  solo = std::sample::Player<f64, f32>(clip = clip_single, looping = true)
+  seen: i32 = 0
+
+when triggers.fired(index):
+  players[index].stop()
+  solo.stop()
+  seen = peek_samples(clip_single)
+
+sample:
+  out1 = f32(seen) + triggers[0]() + triggers[1]()
+  a, b = players[0]()
+  c, d = solo()
+  out2 = f32(a + b + c + d)
+"#;
+        let program = parse_program(source).expect("delegate mixed buffer source should parse");
+        let typed = analyze(program)
+            .expect("when handler with heterogeneous buffers and scalar procs should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("when handler with heterogeneous buffers and scalar procs should lower to MIR");
+    }
+
+    #[test]
     fn indexed_child_delegate_handlers_receive_owner_buffers() {
         let source = r#"
 proc Child:
@@ -1450,6 +1539,72 @@ sample:
         let typed = analyze(program).expect("indexed handler should receive its owner buffer");
         lower_program_to_optimized_mir(&typed)
             .expect("indexed delegate handler buffer access should lower to MIR");
+    }
+
+    #[test]
+    fn nested_buffered_player_preserves_resource_environment_in_mir() {
+        let source = r#"
+import std/sample
+
+buffers:
+  clip: f32[]
+
+proc ClipVoice:
+  buffers:
+    clip: f32[]
+  init:
+    player = std::sample::Player<f64, f32>(clip = clip, looping = true)
+  sample:
+    left, right = player()
+    out1 = f32(left)
+    out2 = f32(right)
+
+init:
+  voice = ClipVoice(clip = clip)
+
+sample:
+  out1, out2 = voice()
+"#;
+        let program = parse_program(source).expect("nested player source should parse");
+        let typed = analyze(program).expect("nested buffered Player should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("nested buffered Player should lower to MIR without losing resource environment");
+    }
+
+    #[test]
+    fn nested_buffered_player_with_owner_delegate_and_dynamic_outputs_lowers_to_mir() {
+        let source = r#"
+import std/sample
+
+buffers:
+  clip: f32[]
+
+proc ClipVoice:
+  outs<f32> 2
+  buffers:
+    clip: f32[]
+  init:
+    player = std::sample::Player<f64, f32>(clip = clip, looping = false)
+    ended: i32 = 0
+  when player.finished():
+    ended = clip.samples()
+  sample:
+    left, right = player()
+    values: f32[2] = [f32(left) + f32(ended), f32(right)]
+    for ch in 0..2:
+      outs[ch] = values[ch]
+
+init:
+  voice = ClipVoice(clip = clip)
+
+sample:
+  out1, out2 = voice()
+"#;
+        let program = parse_program(source).expect("nested player delegate source should parse");
+        let typed = analyze(program)
+            .expect("nested buffered Player with owner delegate and dynamic outs should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("nested buffered Player with owner delegate and dynamic outs should lower to MIR");
     }
 
     #[test]

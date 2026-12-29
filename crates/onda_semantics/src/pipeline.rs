@@ -2148,15 +2148,20 @@ pub fn analyze_with_options_and_inputs(
             },
         );
     }
-    for (name, info) in &const_artifacts.const_array_infos {
-        inferred_array_bindings.insert(
-            name.clone(),
-            InferredArrayParam {
-                elem_ty: info.elem_ty,
-                len: info.len,
-            },
-        );
-    }
+    let const_array_bindings = const_artifacts
+        .const_array_infos
+        .iter()
+        .map(|(name, info)| {
+            (
+                name.clone(),
+                InferredArrayParam {
+                    elem_ty: info.elem_ty,
+                    len: info.len,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    inferred_array_bindings.extend(const_array_bindings.clone());
     for (name, len) in &state_arrays {
         let elem_ty = declared_symbol_scalar_type(current_declared_symbols, name)
             .unwrap_or(PrimitiveType::F32);
@@ -2216,6 +2221,7 @@ pub fn analyze_with_options_and_inputs(
         &inferred_struct_array_roots,
         &inferred_proc_array_roots,
         &inferred_array_bindings,
+        &const_array_bindings,
         &typed_buffers
             .iter()
             .map(|b| {
@@ -2231,6 +2237,7 @@ pub fn analyze_with_options_and_inputs(
                 )
             })
             .collect::<HashMap<_, _>>(),
+        &runtime_def_names,
         &fn_signatures,
         &method_self_struct_internal,
         &def_source_struct_defs,

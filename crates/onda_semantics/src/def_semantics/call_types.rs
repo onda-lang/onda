@@ -314,42 +314,11 @@ impl CallTypeEnv {
             }
         }
         if let Some(proc_name) = self.struct_instances.get(name) {
-            if let Some(api) = self.processor_apis.get(proc_name) {
-                use crate::processor_views::*;
-                let mut shape = ProcessorViewShape::plain(proc_name.clone(), None);
-                if !api.buffers.is_empty() {
-                    shape.environments.push(ProcessorEnvironmentShape {
-                        resource_sources: Vec::new(),
-                        state: Some(ProcessorStateShape {
-                            local_lifecycle: false,
-                            storage: ProcessorStorageShape {
-                                proc_name: proc_name.clone(),
-                                len: None,
-                            },
-                            projection: ProcessorProjection {
-                                owner: proc_name.clone(),
-                                edges: Vec::new(),
-                            },
-                        }),
-                        owner_storage: None,
-                        owner: None,
-                        resources: api
-                            .buffers
-                            .iter()
-                            .map(|buffer| ProcessorResourceShape {
-                                elem_ty: buffer.elem_ty,
-                                channels: buffer.channels.clone(),
-                                len: buffer.is_array.then_some(buffer.array_len),
-                                mapped: false,
-                                mapped_len: None,
-                                alternatives: None,
-                                binding: None,
-                            })
-                            .collect(),
-                        outer: None,
-                    });
-                }
-                return Some(shape);
+            if self.processor_apis.contains_key(proc_name) {
+                return Some(crate::processor_views::ProcessorViewShape::plain(
+                    proc_name.clone(),
+                    None,
+                ));
             }
         }
         if let Some(CallArrayType {
@@ -395,6 +364,58 @@ impl CallTypeEnv {
         let origin = crate::compile_context::source_function_name(function);
         if let Some(params) = catalog.function_params.get(origin) {
             self.processor_bindings.extend(params.clone());
+        }
+        if !self.processor_bindings.contains_key("self") {
+            if let Some(proc_name) = self.struct_instances.get("self").cloned() {
+                if let (Some(api), Some(parameters)) = (
+                    self.processor_apis.get(&proc_name),
+                    catalog.lexical_owner_resources(function, &proc_name),
+                ) {
+                    if parameters
+                        .iter()
+                        .all(|parameter| self.buffer_types.contains_key(*parameter))
+                    {
+                        use crate::processor_views::*;
+                        self.processor_bindings.insert(
+                            "self".to_owned(),
+                            ProcessorViewShape {
+                                proc_name: proc_name.clone(),
+                                extent: ProcessorViewExtent::Scalar,
+                                environments: vec![ProcessorEnvironmentShape {
+                                    resource_sources: Vec::new(),
+                                    state: Some(ProcessorStateShape {
+                                        local_lifecycle: false,
+                                        storage: ProcessorStorageShape {
+                                            proc_name: proc_name.clone(),
+                                            len: None,
+                                        },
+                                        projection: ProcessorProjection {
+                                            owner: proc_name,
+                                            edges: Vec::new(),
+                                        },
+                                    }),
+                                    owner_storage: None,
+                                    owner: None,
+                                    resources: api
+                                        .buffers
+                                        .iter()
+                                        .map(|buffer| ProcessorResourceShape {
+                                            elem_ty: buffer.elem_ty,
+                                            channels: buffer.channels.clone(),
+                                            len: buffer.is_array.then_some(buffer.array_len),
+                                            mapped: false,
+                                            mapped_len: None,
+                                            alternatives: None,
+                                            binding: None,
+                                        })
+                                        .collect(),
+                                    outer: None,
+                                }],
+                            },
+                        );
+                    }
+                }
+            }
         }
     }
 
