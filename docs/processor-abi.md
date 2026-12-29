@@ -27,7 +27,10 @@ onda compile patch.onda --emit obj --output patch.o --meta-out patch.onda.json
 ```
 
 Use a target spec or `--target-triple` when compiling for another platform. Link the object with your
-application using that platform's compiler and linker.
+application using that platform's compiler and linker. Native LLVM builds support the host native
+target plus the `X86`, `AArch64`, `ARM`, and `WebAssembly` AOT target families (when built into the
+linked LLVM installation; official `llvm-bootstrap` builds include `X86`, `AArch64`, and
+`WebAssembly`).
 
 A host then:
 

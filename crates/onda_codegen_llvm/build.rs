@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
 use std::env;
 #[cfg(target_os = "windows")]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "build/llvm_link.rs"]
+mod llvm_link;
 #[path = "build/vector_math.rs"]
 mod vector_math;
 
@@ -21,6 +22,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=LLVM_SYS_211_PREFIX");
     println!("cargo:rerun-if-env-changed=ONDA_LLVM_LINK_MODE");
+    println!("cargo:rerun-if-changed=build/llvm_link.rs");
 
     let Some(prefix) = env::var_os("LLVM_SYS_211_PREFIX") else {
         panic!(
@@ -29,18 +31,35 @@ fn main() {
     };
 
     let prefix_path = PathBuf::from(prefix);
-    vector_math::build(&prefix_path);
+    let link_mode = detect_link_mode(&prefix_path);
+    let selected_targets = match link_mode {
+        LinkMode::Static => {
+            let llvm_config = llvm_config_path(&prefix_path);
+            let built_targets = run_llvm_config(&llvm_config, &["--targets-built"]);
+            Some(llvm_link::selected_aot_targets(&built_targets))
+        }
+        LinkMode::Shared => llvm_config_path_opt(&prefix_path).map(|llvm_config| {
+            let built_targets = run_llvm_config(&llvm_config, &["--targets-built"]);
+            llvm_link::selected_aot_targets(&built_targets)
+        }),
+    };
+
+    vector_math::build(&prefix_path, selected_targets.as_deref());
     let lib_dir = prefix_path.join("lib");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
 
-    match detect_link_mode(&prefix_path) {
+    match link_mode {
         LinkMode::Shared => {
             println!("cargo:rustc-link-lib=dylib=LLVM-C");
             #[cfg(target_os = "windows")]
             copy_llvm_runtime_dlls(&prefix_path);
         }
         LinkMode::Static => {
-            link_static_llvm_components(&prefix_path);
+            let llvm_config = llvm_config_path(&prefix_path);
+            let selected_targets = selected_targets
+                .as_deref()
+                .expect("static mode resolves selected AOT targets");
+            link_static_llvm_components(&llvm_config, selected_targets);
         }
     }
 }
@@ -92,38 +111,38 @@ fn has_shared_llvm_c(prefix_path: &Path) -> bool {
     has_import_or_stub && has_runtime
 }
 
-fn link_static_llvm_components(prefix_path: &Path) {
-    let llvm_config = llvm_config_path(prefix_path);
-    let components = static_llvm_components(&llvm_config);
-    let llvm_libs = run_llvm_config_with_components(
-        &llvm_config,
-        &["--link-static", "--libnames"],
-        &components,
-    );
+fn link_static_llvm_components(
+    llvm_config: &Path,
+    selected_targets: &[llvm_link::SelectedAotTarget],
+) {
+    let components = llvm_link::static_llvm_components(selected_targets);
+    let llvm_libs =
+        run_llvm_config_with_components(llvm_config, &["--link-static", "--libnames"], &components);
     let system_libs = run_llvm_config_with_components(
-        &llvm_config,
+        llvm_config,
         &["--link-static", "--system-libs"],
         &components,
     );
 
-    let mut llvm_link_libs = BTreeSet::new();
-    for token in llvm_libs.split_whitespace() {
-        if let Some(name) = parse_lib_token(token) {
-            llvm_link_libs.insert(name);
-        }
-    }
-    for name in llvm_link_libs {
+    for name in llvm_link::parse_static_llvm_libnames(&llvm_libs) {
         println!("cargo:rustc-link-lib=static={name}");
     }
 
-    let mut system_link_libs = BTreeSet::new();
-    for token in system_libs.split_whitespace() {
-        if let Some(name) = parse_lib_token(token) {
-            system_link_libs.insert(name);
-        }
+    let parsed_system_libs = llvm_link::parse_system_libs(&system_libs);
+    for dir in parsed_system_libs.search_dirs {
+        println!("cargo:rustc-link-search=native={dir}");
     }
-    for name in system_link_libs {
-        println!("cargo:rustc-link-lib=dylib={name}");
+    for lib in parsed_system_libs.libs {
+        match lib {
+            llvm_link::SystemLib::Dylib(name) => println!("cargo:rustc-link-lib=dylib={name}"),
+            llvm_link::SystemLib::DylibVerbatim(name) => {
+                println!("cargo:rustc-link-lib=dylib:+verbatim={name}");
+            }
+            llvm_link::SystemLib::Static(name) => println!("cargo:rustc-link-lib=static={name}"),
+            llvm_link::SystemLib::Framework(name) => {
+                println!("cargo:rustc-link-lib=framework={name}");
+            }
+        }
     }
 
     link_cpp_runtime_for_static_llvm();
@@ -137,48 +156,26 @@ fn link_cpp_runtime_for_static_llvm() {
     println!("cargo:rustc-link-lib=dylib=c++");
 }
 
-fn static_llvm_components(llvm_config: &Path) -> Vec<String> {
-    const BASE_COMPONENTS: &[&str] = &["core", "orcjit", "native", "passes"];
-    const SUPPORTED_AOT_TARGETS: &[(&str, &str)] = &[
-        ("X86", "x86"),
-        ("AArch64", "aarch64"),
-        ("ARM", "arm"),
-        ("WebAssembly", "webassembly"),
-    ];
-
-    let built_targets = run_llvm_config(llvm_config, &["--targets-built"]);
-    let built_targets = built_targets
-        .split_whitespace()
-        .map(str::trim)
-        .filter(|target| !target.is_empty())
-        .collect::<BTreeSet<_>>();
-
-    let mut components = BASE_COMPONENTS
-        .iter()
-        .map(|component| (*component).to_owned())
-        .collect::<Vec<_>>();
-    for (target_name, component) in SUPPORTED_AOT_TARGETS {
-        if built_targets.contains(target_name) {
-            components.push((*component).to_owned());
-        }
-    }
-    components
-}
-
-fn llvm_config_path(prefix_path: &Path) -> PathBuf {
+fn llvm_config_path_opt(prefix_path: &Path) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     let path = prefix_path.join("bin").join("llvm-config.exe");
     #[cfg(not(target_os = "windows"))]
     let path = prefix_path.join("bin").join("llvm-config");
 
-    if !path.exists() {
+    path.exists().then_some(path)
+}
+
+fn llvm_config_path(prefix_path: &Path) -> PathBuf {
+    llvm_config_path_opt(prefix_path).unwrap_or_else(|| {
+        #[cfg(target_os = "windows")]
+        let expected = prefix_path.join("bin").join("llvm-config.exe");
+        #[cfg(not(target_os = "windows"))]
+        let expected = prefix_path.join("bin").join("llvm-config");
         panic!(
             "llvm-config not found at '{}'. Set LLVM_SYS_211_PREFIX to a valid LLVM install.",
-            path.display()
+            expected.display()
         );
-    }
-
-    path
+    })
 }
 
 fn run_llvm_config(llvm_config: &Path, args: &[&str]) -> String {
@@ -216,23 +213,6 @@ fn run_llvm_config_with_components(
     args.extend(components.iter().cloned());
     let args_ref = args.iter().map(|arg| arg.as_str()).collect::<Vec<_>>();
     run_llvm_config(llvm_config, &args_ref)
-}
-
-fn parse_lib_token(token: &str) -> Option<String> {
-    let t = token.trim().trim_matches('"');
-    if t.is_empty() {
-        return None;
-    }
-
-    if let Some(rest) = t.strip_prefix("-l") {
-        return Some(rest.to_string());
-    }
-
-    let name = Path::new(t).file_stem()?.to_str()?.to_string();
-    if let Some(stripped) = name.strip_prefix("lib") {
-        return Some(stripped.to_string());
-    }
-    Some(name)
 }
 
 #[cfg(target_os = "windows")]
