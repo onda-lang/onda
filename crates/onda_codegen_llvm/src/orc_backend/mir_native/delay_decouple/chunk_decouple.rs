@@ -466,15 +466,15 @@ pub(super) unsafe fn decouple_delay_lines(
         } else {
             chunk_size
         };
+        let Some(elem_abi_size) = abi_byte_size(dl, line.sag.elem_ty).filter(|&sz| sz > 0) else {
+            return Ok((false, false));
+        };
         let rd_ty = LLVMArrayType2(line.sag.elem_ty, rd_len);
         let wr_ty = LLVMArrayType2(line.sag.elem_ty, chunk_size);
         let Some(rd_bytes) = abi_byte_size(dl, rd_ty) else {
             return Ok((false, false));
         };
         let Some(wr_bytes) = abi_byte_size(dl, wr_ty) else {
-            return Ok((false, false));
-        };
-        let Some(elem_abi_size) = abi_byte_size(dl, line.sag.elem_ty).filter(|&sz| sz > 0) else {
             return Ok((false, false));
         };
         let elem_align = abi_alignment(dl, line.sag.elem_ty).unwrap_or(1);

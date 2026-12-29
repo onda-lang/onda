@@ -1538,10 +1538,10 @@ unsafe fn distribute_loop(
         if total_lane_buffers > max_buffer_edges {
             return Ok((false, false));
         }
-        let arr_ty = LLVMArrayType2(buf_elem_ty, chunk_size);
         let Some(elem_abi_size) = abi_byte_size(dl, buf_elem_ty).filter(|&sz| sz > 0) else {
             return Ok((false, false));
         };
+        let arr_ty = LLVMArrayType2(buf_elem_ty, chunk_size);
         let Some(arr_bytes) = abi_byte_size(dl, arr_ty) else {
             return Ok((false, false));
         };
