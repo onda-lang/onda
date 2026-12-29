@@ -866,3 +866,197 @@ block:
         }
     }
 }
+
+#[test]
+fn scalable_sve_vectorization_lowers_and_emits_cleanly() {
+    use onda_codegen_llvm::{
+        lower_optimized_mir_to_object_artifact, lower_optimized_mir_to_target_llvm_ir,
+        MirTargetOptions, TargetConfig, TargetCpu,
+    };
+    let transform = compile(
+        r#"
+params:
+  factor = 0.75
+
+def transform(src: f32[], dst: f32[], scale):
+  for i in 0..min(src.len(), dst.len()):
+    dst[i] = src[i] * scale
+
+init:
+  src: f32[256]
+  dst: f32[256]
+  for i in 0..256:
+    src[i] = f32(i)
+block:
+  transform(src[:], dst[:], factor)
+  sample:
+    out1 = dst[3]
+"#,
+    );
+    let reverse = compile(
+        r#"
+params:
+  count = 509
+  factor = 0.875
+def reverse(src: f32[], dst: f32[], factor):
+  for i in 0..min(src.len(), dst.len()):
+    dst[i] = src[src.len() - 1 - i] * factor
+init:
+  values: f32[512]
+  results: f32[512]
+  for i in 0..512:
+    values[i] = f32(i)
+block:
+  reverse(values[:count], results[:count], factor)
+  sample:
+    out1 = results[3]
+"#,
+    );
+    let mixed = compile(include_str!(
+        "../../../packages/onda_binaryen_web/test/fixtures/mixed-storage-origins.onda"
+    ));
+
+    let mut saw_scalable = false;
+    for cpu in ["neoverse-v1", "neoverse-n2", "neoverse-v2"] {
+        let options = MirTargetOptions {
+            target: TargetConfig {
+                triple: Some("aarch64-unknown-linux-gnu".to_string()),
+                cpu: TargetCpu::Explicit(cpu.to_string()),
+                features: Some("+sve".to_string()),
+                opt_level: onda_codegen_llvm::TargetOptLevel::O3,
+                ..TargetConfig::default()
+            },
+            ..MirTargetOptions::default()
+        };
+        for (name, program) in [
+            ("transform", &transform),
+            ("reverse", &reverse),
+            ("mixed", &mixed),
+        ] {
+            let ir = lower_optimized_mir_to_target_llvm_ir(program, &options)
+                .unwrap_or_else(|err| panic!("{cpu}/{name} IR lowering failed: {err:?}"));
+            if ir.contains("<vscale x ") {
+                saw_scalable = true;
+            }
+            if name == "transform" {
+                let vectors: Vec<_> = ir
+                    .lines()
+                    .filter(|line| line.contains("load <") && !line.contains("%array_element"))
+                    .collect();
+                assert!(
+                    !vectors.is_empty(),
+                    "{cpu}/{name} did not emit vector loads: {ir}"
+                );
+                for access in vectors {
+                    let alignment: u32 = access
+                        .split("align ")
+                        .nth(1)
+                        .unwrap_or_else(|| panic!("{cpu}/{name} missing align: {access}"))
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert!(
+                        alignment >= 16,
+                        "{cpu}/{name} aligned state was weakened: {access}"
+                    );
+                }
+            } else if name == "reverse" {
+                assert!(
+                    ir.contains("load <"),
+                    "{cpu}/{name} reverse slice loop did not emit `load <`: {ir}"
+                );
+            }
+            let obj = lower_optimized_mir_to_object_artifact(program, &options)
+                .unwrap_or_else(|err| panic!("{cpu}/{name} object emission failed: {err:?}"));
+            assert!(
+                !obj.object_bytes.is_empty(),
+                "{cpu}/{name} produced empty object"
+            );
+        }
+    }
+    assert!(
+        saw_scalable,
+        "expected SVE target configs to exercise scalable vector IR"
+    );
+}
+
+#[test]
+fn scalable_sve_dsp_loops_lower_and_emit_cleanly() {
+    use onda_codegen_llvm::{
+        lower_optimized_mir_to_object_artifact, lower_optimized_mir_to_target_llvm_ir,
+        MirTargetOptions, TargetConfig, TargetCpu,
+    };
+    let dsp_program = compile(
+        r#"
+ins:
+  in1: f32
+outs:
+  out1: f32
+params:
+  freq = 440.0
+  drive = 1.5
+  delay_samps = 13.4
+init:
+  ring: f32[256]
+  wpos = 0
+  phase = 0.0
+  z1 = 0.0
+  z2 = 0.0
+  gains: f32[64]
+  for i in 0..64:
+    gains[i] = 1.0 / f32(i + 1)
+block:
+  gain_sum = 0.0
+  for i in 0..64:
+    gain_sum += gains[i] * gains[i]
+  sample:
+    phase = phase + freq / 48000.0
+    if phase >= 1.0:
+      phase = phase - 1.0
+    osc = sin(phase * 6.2831853) + 0.5 * cos(phase * 12.56637)
+    ring[wpos & 255] = in1 + osc * 0.25
+    rpos = f32(wpos) - delay_samps
+    ri = i32(floor(rpos))
+    frac = rpos - f32(ri)
+    d0 = ring[ri & 255]
+    d1 = ring[(ri + 1) & 255]
+    delayed = d0 + (d1 - d0) * frac
+    wpos = (wpos + 1) & 255
+    x = delayed + in1 * 0.1
+    y = 0.2 * x + z1
+    z1 = 0.3 * x - 0.5 * y + z2
+    z2 = 0.1 * x - 0.25 * y
+    shaped = tanh(y * drive) * pow(2.0, 0.1 * osc)
+    out1 = shaped * 0.01 * gain_sum
+"#,
+    );
+    for cpu in ["neoverse-v1", "neoverse-n2", "neoverse-v2"] {
+        for fast_math in [false, true] {
+            let options = MirTargetOptions {
+                fast_math,
+                target: TargetConfig {
+                    triple: Some("aarch64-unknown-linux-gnu".to_string()),
+                    cpu: TargetCpu::Explicit(cpu.to_string()),
+                    features: Some("+sve".to_string()),
+                    opt_level: onda_codegen_llvm::TargetOptLevel::O3,
+                    ..TargetConfig::default()
+                },
+                ..MirTargetOptions::default()
+            };
+            let ir = lower_optimized_mir_to_target_llvm_ir(&dsp_program, &options)
+                .unwrap_or_else(|err| panic!("{cpu}/fast_math={fast_math} IR failed: {err:?}"));
+            assert!(
+                !ir.contains("llvm.exp2.v"),
+                "{cpu}/fast_math={fast_math} left unresolved fixed vector exp2: {ir}"
+            );
+            let obj = lower_optimized_mir_to_object_artifact(&dsp_program, &options)
+                .unwrap_or_else(|err| panic!("{cpu}/fast_math={fast_math} object failed: {err:?}"));
+            assert!(
+                !obj.object_bytes.is_empty(),
+                "{cpu}/fast_math={fast_math} produced empty object"
+            );
+        }
+    }
+}

@@ -186,6 +186,11 @@ unsafe fn trace_vec_lanes(
         LLVMOpcode::LLVMShuffleVector => {
             let op0 = LLVMGetOperand(inst, 0);
             let op1 = LLVMGetOperand(inst, 1);
+            if LLVMGetTypeKind(LLVMTypeOf(inst)) != LLVMTypeKind::LLVMVectorTypeKind
+                || LLVMGetTypeKind(LLVMTypeOf(op0)) != LLVMTypeKind::LLVMVectorTypeKind
+            {
+                return out;
+            }
             let op_w = LLVMGetVectorSize(LLVMTypeOf(op0)) as usize;
             let a = trace_vec_lanes(op0, bb, op_w, depth - 1);
             let b = trace_vec_lanes(op1, bb, op_w, depth - 1);
@@ -393,7 +398,11 @@ unsafe fn break_serial_cascade_slp(
             }
             let op = LLVMGetInstructionOpcode(inst);
             if op == LLVMOpcode::LLVMInsertElement {
-                let iw = LLVMGetVectorSize(LLVMTypeOf(inst)) as usize;
+                let ity = LLVMTypeOf(inst);
+                if LLVMGetTypeKind(ity) != LLVMTypeKind::LLVMVectorTypeKind {
+                    continue;
+                }
+                let iw = LLVMGetVectorSize(ity) as usize;
                 let lanes = trace_vec_lanes(inst, bb, iw, 24);
                 let mut pairs = 0usize;
                 for (k, lane_val) in lanes.iter().enumerate() {

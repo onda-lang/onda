@@ -295,34 +295,61 @@ pub(super) unsafe fn has_external_uses_outside_blocks(
     false
 }
 
+/// Returns `true` if `ty` is a scalable vector (`<vscale x N x T>`) or an
+/// aggregate (array or struct) containing one.
+///
+/// LLVM's `LLVMTypeIsSized` returns `1` for scalable vectors, yet
+/// `LLVMABISizeOfType` / `LLVMStoreSizeOfType` abort the process with
+/// `LLVM ERROR: Invalid size request on a scalable vector.`.
+pub(super) unsafe fn type_is_scalable(ty: LLVMTypeRef) -> bool {
+    if ty.is_null() {
+        return false;
+    }
+    match LLVMGetTypeKind(ty) {
+        LLVMTypeKind::LLVMScalableVectorTypeKind => true,
+        LLVMTypeKind::LLVMArrayTypeKind => type_is_scalable(LLVMGetElementType(ty)),
+        LLVMTypeKind::LLVMStructTypeKind => {
+            if LLVMIsOpaqueStruct(ty) != 0 {
+                return false;
+            }
+            let n = LLVMCountStructElementTypes(ty);
+            (0..n).any(|i| type_is_scalable(LLVMStructGetTypeAtIndex(ty, i)))
+        }
+        _ => false,
+    }
+}
+
 /// ABI allocation byte size (also GEP element stride and array element pitch)
-/// of a sized LLVM type under `data_layout`.
+/// of a fixed-size LLVM type under `data_layout`.
 ///
 /// Uses `LLVMABISizeOfType` so non-power-of-two vectors (`<3 x float>` = 16B),
 /// non-byte-aligned integers (`i24` = 4B), pointers (4B on 32-bit, 8B on 64-bit),
-/// and nested arrays match LLVM DataLayout stride semantics exactly.
+/// and nested arrays match LLVM DataLayout stride semantics exactly. Returns
+/// `None` for unsized or scalable-vector types.
 pub(super) unsafe fn abi_byte_size(data_layout: LLVMTargetDataRef, ty: LLVMTypeRef) -> Option<u64> {
-    if data_layout.is_null() || ty.is_null() || LLVMTypeIsSized(ty) == 0 {
+    if data_layout.is_null() || ty.is_null() || LLVMTypeIsSized(ty) == 0 || type_is_scalable(ty) {
         return None;
     }
     Some(LLVMABISizeOfType(data_layout, ty))
 }
 
-/// Exact number of bytes accessed in memory by a `load` or `store` of `ty`
-/// under `data_layout` (`<3 x float>` = 12B, `i24` = 3B, `ptr` = 4B/8B).
+/// Exact number of bytes accessed in memory by a `load` or `store` of a
+/// fixed-size `ty` under `data_layout` (`<3 x float>` = 12B, `i24` = 3B,
+/// `ptr` = 4B/8B). Returns `None` for unsized or scalable-vector types.
 pub(super) unsafe fn store_byte_size(
     data_layout: LLVMTargetDataRef,
     ty: LLVMTypeRef,
 ) -> Option<u64> {
-    if data_layout.is_null() || ty.is_null() || LLVMTypeIsSized(ty) == 0 {
+    if data_layout.is_null() || ty.is_null() || LLVMTypeIsSized(ty) == 0 || type_is_scalable(ty) {
         return None;
     }
     Some(LLVMStoreSizeOfType(data_layout, ty))
 }
 
-/// Guaranteed power-of-two ABI alignment of `ty` under `data_layout`.
+/// Guaranteed power-of-two ABI alignment of a fixed-size `ty` under
+/// `data_layout`. Returns `None` for unsized or scalable-vector types.
 pub(super) unsafe fn abi_alignment(data_layout: LLVMTargetDataRef, ty: LLVMTypeRef) -> Option<u32> {
-    if data_layout.is_null() || ty.is_null() || LLVMTypeIsSized(ty) == 0 {
+    if data_layout.is_null() || ty.is_null() || LLVMTypeIsSized(ty) == 0 || type_is_scalable(ty) {
         return None;
     }
     Some(LLVMABIAlignmentOfType(data_layout, ty).max(1))
@@ -1425,6 +1452,56 @@ dst:
                 0,
                 "cloned instructions must verify cleanly"
             );
+
+            LLVMDisposeModule(module);
+            LLVMContextDispose(ctx);
+        }
+    }
+
+    #[test]
+    fn scalable_vector_types_report_none_for_fixed_layout_queries() {
+        unsafe {
+            let ctx = LLVMContextCreate();
+            let module = LLVMModuleCreateWithNameInContext(c"scalable_layout".as_ptr(), ctx);
+            let dl = LLVMGetModuleDataLayout(module);
+            let f32_ty = LLVMFloatTypeInContext(ctx);
+            let fixed_v4 = LLVMVectorType(f32_ty, 4);
+            let scalable_v4 = LLVMScalableVectorType(f32_ty, 4);
+            let mut scalable_struct_elems = [scalable_v4, scalable_v4];
+            let scalable_struct = LLVMStructTypeInContext(
+                ctx,
+                scalable_struct_elems.as_mut_ptr(),
+                scalable_struct_elems.len() as u32,
+                0,
+            );
+            let mut fixed_struct_elems = [f32_ty, fixed_v4];
+            let fixed_struct = LLVMStructTypeInContext(
+                ctx,
+                fixed_struct_elems.as_mut_ptr(),
+                fixed_struct_elems.len() as u32,
+                0,
+            );
+
+            assert!(!type_is_scalable(f32_ty));
+            assert!(!type_is_scalable(fixed_v4));
+            assert!(!type_is_scalable(fixed_struct));
+            assert!(type_is_scalable(scalable_v4));
+            assert!(type_is_scalable(scalable_struct));
+
+            assert_eq!(abi_byte_size(dl, fixed_v4), Some(16));
+            assert_eq!(store_byte_size(dl, fixed_v4), Some(16));
+            assert!(abi_alignment(dl, fixed_v4).is_some());
+            assert!(abi_byte_size(dl, fixed_struct).is_some());
+
+            // `LLVMTypeIsSized` returns 1 for scalable vectors, yet querying
+            // fixed byte sizes directly aborts inside LLVM.
+            assert_eq!(LLVMTypeIsSized(scalable_v4), 1);
+            assert_eq!(abi_byte_size(dl, scalable_v4), None);
+            assert_eq!(store_byte_size(dl, scalable_v4), None);
+            assert_eq!(abi_alignment(dl, scalable_v4), None);
+            assert_eq!(abi_byte_size(dl, scalable_struct), None);
+            assert_eq!(store_byte_size(dl, scalable_struct), None);
+            assert_eq!(abi_alignment(dl, scalable_struct), None);
 
             LLVMDisposeModule(module);
             LLVMContextDispose(ctx);

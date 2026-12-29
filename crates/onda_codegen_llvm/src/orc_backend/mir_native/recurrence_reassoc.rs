@@ -786,53 +786,52 @@ unsafe fn collect_fadd_leaves_with_lanes(
             }
         }
         LLVMOpcode::LLVMExtractElement if lane.is_none() => {
+            let src = LLVMGetOperand(inst, 0);
             let idx = LLVMGetOperand(inst, 1);
-            if !LLVMIsAConstantInt(idx).is_null() {
+            if LLVMGetTypeKind(LLVMTypeOf(src)) == LLVMTypeKind::LLVMVectorTypeKind
+                && !LLVMIsAConstantInt(idx).is_null()
+            {
                 let l = LLVMConstIntGetZExtValue(idx) as u32;
-                collect_fadd_leaves_with_lanes(
-                    LLVMGetOperand(inst, 0),
-                    Some(l),
-                    false,
-                    bb,
-                    leaves,
-                    fmf_acc,
-                    depth - 1,
-                );
+                collect_fadd_leaves_with_lanes(src, Some(l), false, bb, leaves, fmf_acc, depth - 1);
                 return;
             }
         }
         LLVMOpcode::LLVMShuffleVector => {
             if let Some(l) = lane {
-                let mask_len = LLVMGetNumMaskElements(inst);
-                if l < mask_len {
-                    let src_l = LLVMGetMaskValue(inst, l);
-                    if src_l >= 0 {
-                        let v0 = LLVMGetOperand(inst, 0);
-                        let w0 = LLVMGetVectorSize(LLVMTypeOf(v0)) as i32;
-                        if src_l < w0 {
-                            collect_fadd_leaves_with_lanes(
-                                v0,
-                                Some(src_l as u32),
-                                false,
-                                bb,
-                                leaves,
-                                fmf_acc,
-                                depth - 1,
-                            );
-                            return;
-                        }
-                        let v1 = LLVMGetOperand(inst, 1);
-                        if src_l < 2 * w0 {
-                            collect_fadd_leaves_with_lanes(
-                                v1,
-                                Some((src_l - w0) as u32),
-                                false,
-                                bb,
-                                leaves,
-                                fmf_acc,
-                                depth - 1,
-                            );
-                            return;
+                let v0 = LLVMGetOperand(inst, 0);
+                if LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMTypeKind::LLVMVectorTypeKind
+                    && LLVMGetTypeKind(LLVMTypeOf(v0)) == LLVMTypeKind::LLVMVectorTypeKind
+                {
+                    let mask_len = LLVMGetNumMaskElements(inst);
+                    if l < mask_len {
+                        let src_l = LLVMGetMaskValue(inst, l);
+                        if src_l >= 0 {
+                            let w0 = LLVMGetVectorSize(LLVMTypeOf(v0)) as i32;
+                            if src_l < w0 {
+                                collect_fadd_leaves_with_lanes(
+                                    v0,
+                                    Some(src_l as u32),
+                                    false,
+                                    bb,
+                                    leaves,
+                                    fmf_acc,
+                                    depth - 1,
+                                );
+                                return;
+                            }
+                            let v1 = LLVMGetOperand(inst, 1);
+                            if src_l < 2 * w0 {
+                                collect_fadd_leaves_with_lanes(
+                                    v1,
+                                    Some((src_l - w0) as u32),
+                                    false,
+                                    bb,
+                                    leaves,
+                                    fmf_acc,
+                                    depth - 1,
+                                );
+                                return;
+                            }
                         }
                     }
                 }
