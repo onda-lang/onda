@@ -1542,6 +1542,72 @@ sample:
     }
 
     #[test]
+    fn nested_buffered_player_preserves_resource_environment_in_mir() {
+        let source = r#"
+import std/sample
+
+buffers:
+  clip: f32[]
+
+proc ClipVoice:
+  buffers:
+    clip: f32[]
+  init:
+    player = std::sample::Player<f64, f32>(clip = clip, looping = true)
+  sample:
+    left, right = player()
+    out1 = f32(left)
+    out2 = f32(right)
+
+init:
+  voice = ClipVoice(clip = clip)
+
+sample:
+  out1, out2 = voice()
+"#;
+        let program = parse_program(source).expect("nested player source should parse");
+        let typed = analyze(program).expect("nested buffered Player should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("nested buffered Player should lower to MIR without losing resource environment");
+    }
+
+    #[test]
+    fn nested_buffered_player_with_owner_delegate_and_dynamic_outputs_lowers_to_mir() {
+        let source = r#"
+import std/sample
+
+buffers:
+  clip: f32[]
+
+proc ClipVoice:
+  outs<f32> 2
+  buffers:
+    clip: f32[]
+  init:
+    player = std::sample::Player<f64, f32>(clip = clip, looping = false)
+    ended: i32 = 0
+  when player.finished():
+    ended = clip.samples()
+  sample:
+    left, right = player()
+    values: f32[2] = [f32(left) + f32(ended), f32(right)]
+    for ch in 0..2:
+      outs[ch] = values[ch]
+
+init:
+  voice = ClipVoice(clip = clip)
+
+sample:
+  out1, out2 = voice()
+"#;
+        let program = parse_program(source).expect("nested player delegate source should parse");
+        let typed = analyze(program)
+            .expect("nested buffered Player with owner delegate and dynamic outs should analyze");
+        lower_program_to_optimized_mir(&typed)
+            .expect("nested buffered Player with owner delegate and dynamic outs should lower to MIR");
+    }
+
+    #[test]
     fn delegates_reject_init_reachability_through_runtime_defs() {
         assert_analyze_error_contains(
             r#"
