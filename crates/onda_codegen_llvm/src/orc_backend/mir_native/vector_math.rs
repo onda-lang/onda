@@ -667,3 +667,163 @@ unsafe fn emit_base_call(
     LLVMAddCallSiteAttribute(call, llvm_sys::LLVMAttributeFunctionIndex, attribute);
     Ok(call)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
+    use llvm_sys::target_machine::{
+        LLVMCodeGenFileType, LLVMDisposeTargetMachine, LLVMTargetMachineEmitToMemoryBuffer,
+    };
+
+    #[test]
+    fn resolve_vector_exp2_handles_narrow_exact_and_wide_vectors() {
+        super::super::pipeline::initialize_codegen_targets();
+        unsafe {
+            let config = super::super::super::jit_utils::resolve_target_machine_config(
+                &crate::TargetConfig {
+                    cpu: crate::TargetCpu::Explicit("apple-m1".to_owned()),
+                    ..crate::TargetConfig::for_triple("aarch64-apple-darwin")
+                },
+            )
+            .expect("resolve aarch64 target config");
+            let tm = OwnedLlvm::new(
+                super::super::super::jit_utils::create_target_machine_from_config(&config)
+                    .expect("create aarch64 target machine"),
+                LLVMDisposeTargetMachine,
+            );
+            let triple = super::super::super::jit_utils::target_machine_triple_string(tm.get())
+                .expect("triple");
+            let data_layout =
+                super::super::super::jit_utils::target_machine_data_layout_string(tm.get())
+                    .expect("data layout");
+
+            let ctx = OwnedLlvm::new(LLVMContextCreate(), LLVMContextDispose);
+            let module = OwnedLlvm::new(
+                LLVMModuleCreateWithNameInContext(c"resolve_vector_exp2_test".as_ptr(), ctx.get()),
+                LLVMDisposeModule,
+            );
+            let triple_c = CString::new(triple).unwrap();
+            let layout_c = CString::new(data_layout).unwrap();
+            LLVMSetTarget(module.get(), triple_c.as_ptr());
+            LLVMSetDataLayout(module.get(), layout_c.as_ptr());
+
+            let f32_ty = LLVMFloatTypeInContext(ctx.get());
+            let f64_ty = LLVMDoubleTypeInContext(ctx.get());
+            let b = OwnedLlvm::new(LLVMCreateBuilderInContext(ctx.get()), LLVMDisposeBuilder);
+
+            // Exercise narrow (<4), exact (4), 2-chunk (5, 8), and multi-chunk (16, 6x f64)
+            // `@llvm.exp2.v*` intrinsics against AArch64 NEON (`advsimd`: v4f32 / v2f64).
+            let cases: &[(&str, LLVMTypeRef, u32, usize, &str)] = &[
+                ("narrow_v2f32", f32_ty, 2, 1, "Sleef_exp2f4_u10advsimd"),
+                ("narrow_v3f32", f32_ty, 3, 1, "Sleef_exp2f4_u10advsimd"),
+                ("exact_v4f32", f32_ty, 4, 1, "Sleef_exp2f4_u10advsimd"),
+                ("split_v5f32", f32_ty, 5, 2, "Sleef_exp2f4_u10advsimd"),
+                ("split_v8f32", f32_ty, 8, 2, "Sleef_exp2f4_u10advsimd"),
+                ("split_v16f32", f32_ty, 16, 4, "Sleef_exp2f4_u10advsimd"),
+                ("split_v6f64", f64_ty, 6, 3, "Sleef_exp2d2_u10advsimd"),
+            ];
+
+            let mut wrappers = Vec::new();
+            for &(wrapper_name, elem_ty, lanes, expected_calls, expected_helper) in cases {
+                let vec_ty = LLVMVectorType(elem_ty, lanes);
+                let mut params = [vec_ty];
+                let fn_ty = LLVMFunctionType(vec_ty, params.as_mut_ptr(), 1, 0);
+                let suffix = if elem_ty == f32_ty { "f32" } else { "f64" };
+                let intr_name = CString::new(format!("llvm.exp2.v{lanes}{suffix}")).unwrap();
+                let intr_fn = LLVMAddFunction(module.get(), intr_name.as_ptr(), fn_ty);
+
+                let wrapper_c = CString::new(wrapper_name).unwrap();
+                let wrapper = LLVMAddFunction(module.get(), wrapper_c.as_ptr(), fn_ty);
+                let entry = LLVMAppendBasicBlockInContext(ctx.get(), wrapper, c"entry".as_ptr());
+                LLVMPositionBuilderAtEnd(b.get(), entry);
+                let mut args = [LLVMGetParam(wrapper, 0)];
+                let call = LLVMBuildCall2(
+                    b.get(),
+                    fn_ty,
+                    intr_fn,
+                    args.as_mut_ptr(),
+                    1,
+                    c"res".as_ptr(),
+                );
+                LLVMBuildRet(b.get(), call);
+                wrappers.push((wrapper_name, wrapper, expected_calls, expected_helper));
+            }
+
+            link_helpers(module.get(), tm.get()).expect("link_helpers should resolve all widths");
+
+            let mut verify_msg = null_mut();
+            let verify_failed = LLVMVerifyModule(
+                module.get(),
+                LLVMVerifierFailureAction::LLVMReturnStatusAction,
+                &mut verify_msg,
+            );
+            if verify_failed != 0 {
+                let detail = if verify_msg.is_null() {
+                    String::new()
+                } else {
+                    let s = CStr::from_ptr(verify_msg).to_string_lossy().into_owned();
+                    LLVMDisposeMessage(verify_msg);
+                    s
+                };
+                panic!("LLVM verification failed after resolve_vector_exp2:\n{detail}");
+            }
+            if !verify_msg.is_null() {
+                LLVMDisposeMessage(verify_msg);
+            }
+
+            let ir = super::super::super::jit_utils::llvm_module_to_string(module.get())
+                .expect("module to string");
+            assert!(
+                !ir.contains("@llvm.exp2."),
+                "all vector @llvm.exp2 intrinsics should be resolved and deleted:\n{ir}"
+            );
+
+            for (wrapper_name, wrapper, expected_calls, expected_helper) in wrappers {
+                let mut helper_calls = 0usize;
+                let mut bb = LLVMGetFirstBasicBlock(wrapper);
+                while !bb.is_null() {
+                    let mut inst = LLVMGetFirstInstruction(bb);
+                    while !inst.is_null() {
+                        if LLVMGetInstructionOpcode(inst) == llvm_sys::LLVMOpcode::LLVMCall {
+                            let callee_name = function_name(LLVMGetCalledValue(inst));
+                            assert_eq!(
+                                callee_name, expected_helper,
+                                "{wrapper_name}: unexpected callee {callee_name}"
+                            );
+                            assert_eq!(
+                                LLVMGetInstructionCallConv(inst),
+                                llvm_sys::LLVMCallConv::LLVMFastCallConv as u32,
+                                "{wrapper_name}: expected fastcc on SLEEF call"
+                            );
+                            helper_calls += 1;
+                        }
+                        inst = LLVMGetNextInstruction(inst);
+                    }
+                    bb = LLVMGetNextBasicBlock(bb);
+                }
+                assert_eq!(
+                    helper_calls, expected_calls,
+                    "{wrapper_name}: expected {expected_calls} calls to {expected_helper}, got {helper_calls}"
+                );
+            }
+
+            // Verify AArch64 machine lowering accepts every padded/chunked shuffle and call.
+            let mut emit_err = null_mut();
+            let mut mem_buf = null_mut();
+            let emit_status = LLVMTargetMachineEmitToMemoryBuffer(
+                tm.get(),
+                module.get(),
+                LLVMCodeGenFileType::LLVMObjectFile,
+                &mut emit_err,
+                &mut mem_buf,
+            );
+            assert_eq!(emit_status, 0, "AArch64 object emission failed");
+            assert!(!mem_buf.is_null() && LLVMGetBufferSize(mem_buf) > 0);
+            LLVMDisposeMemoryBuffer(mem_buf);
+            if !emit_err.is_null() {
+                LLVMDisposeMessage(emit_err);
+            }
+        }
+    }
+}

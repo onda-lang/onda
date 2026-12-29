@@ -44,6 +44,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     `O(inputs + outputs)` fast path and a cold fallback helper, and group hot scalar state
     ahead of cache-staggered large delay arrays in native state layout.
 
+### Fixed
+
+- Infer buffer parameters accurately for runtime-only `def` helpers referencing top-level
+  `buffers:` (such as passing a top-level buffer into a `when` delegate handler), while
+  keeping ordinary `def` helpers lexically isolated (#21).
+- Preserve lexical buffer-resource environments for nested buffered processors inside wrapper
+  processors across type checking and MIR lowering, including `when` handlers and dynamic
+  `outs[i]` loops (#22).
+- Track processor `event` and local helper mutations during reference permission inference
+  across struct methods, free helpers, aliased parameters, and indexed processor arrays (#23).
+- Preserve `--system-libs` search paths, library kinds, frameworks, verbatim shared libraries,
+  and `--libnames` order when linking static LLVM, and initialize the exact supported AOT
+  target set (`X86`, `AArch64`, `ARM`, `WebAssembly`, plus the host target) intersected with
+  `llvm-config --targets-built` (#24).
+
 ## [0.9.4]
 
 ### Added
