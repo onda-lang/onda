@@ -643,7 +643,7 @@ jobs:
   npm-publish:
     name: Publish npm packages
     if: github.event_name == 'push'
-    needs: web
+    needs: [build, web]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
